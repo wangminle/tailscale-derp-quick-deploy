@@ -288,6 +288,7 @@ test_bug061_scheduled_healthcheck_keeps_non_global_ip_opt_in() {
 }
 
 test_bug077_running_exe_not_disk_binary() {
+  [[ -e /proc/self/exe ]] || { echo 'skip - BUG077 需要 Linux /proc'; return 77; }
   local src="$case_tmp/tailscaled.c" pid="" rev="" disk_rev=""
   cat >"$src" <<'EOF'
 #include <stdio.h>
@@ -305,6 +306,7 @@ EOF
   command -v gcc >/dev/null 2>&1 || fail "需要 gcc 才能区分运行中的 tailscaled 与磁盘文件"
   gcc -std=c11 -DCOMMIT='"aaaaaaaaaaaa"' -o "$case_tmp/live-a" "$src" || fail "无法编译运行中的 daemon"
   gcc -std=c11 -DCOMMIT='"bbbbbbbbbbbb"' -o "$case_tmp/disk-b" "$src" || fail "无法编译磁盘上的 tailscaled"
+  chmod 755 "$case_tmp/live-a" "$case_tmp/disk-b"
   mkdir -p "$case_tmp/bin"
   cp "$case_tmp/live-a" "$case_tmp/bin/tailscaled"
   "$case_tmp/bin/tailscaled" >/dev/null 2>&1 &
@@ -312,11 +314,12 @@ EOF
   BUG077_PID=$pid
   trap 'if [[ -n "${BUG077_PID:-}" ]]; then kill "$BUG077_PID" 2>/dev/null || true; wait "$BUG077_PID" 2>/dev/null || true; fi; rm -rf "$case_tmp"' EXIT
   local i
-  for i in 1 2 3 4 5 6 7 8 9 10; do
-    [[ -x "/proc/${pid}/exe" ]] && break
+  for ((i=0; i<100; i++)); do
+    [[ "/proc/${pid}/exe" -ef "$case_tmp/bin/tailscaled" ]] && break
     sleep 0.05
   done
-  [[ -d "/proc/${pid}" ]] || fail "测试进程没有启动"
+  [[ "/proc/${pid}/exe" -ef "$case_tmp/bin/tailscaled" ]] ||
+    fail "等待测试进程执行旧 tailscaled inode 超时（PID ${pid}）"
   mv -f "$case_tmp/disk-b" "$case_tmp/bin/tailscaled"
   systemctl() {
     if [[ "$*" == "show -p MainPID --value tailscaled" ]]; then
@@ -501,7 +504,7 @@ for test_name in "${selected[@]}"; do
     "$test_name"
   ); then
     echo "ok - $test_name"
-  else
+  elif [[ "$?" -ne 77 ]]; then
     echo "not ok - $test_name" >&2
     failed=$((failed + 1))
   fi

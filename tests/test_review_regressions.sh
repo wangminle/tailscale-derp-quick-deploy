@@ -2894,6 +2894,30 @@ test_bug158_check_without_usable_go_is_explicitly_unverified() {
   [[ ! -e "$case_tmp/unexpected-query" ]] || fail '旧Go不得执行包含Origin的模块查询'
 }
 
+# BUG-175 重开：check 入口先统一激活脚本自装的 Go，再判断是否缺失（sudo secure_path 不含 /usr/local/go/bin）。
+test_bug175_reopen_check_entry_discovers_installed_go() {
+  local requested=3b273a64cef3fe6d3d495afae7bb6a553344ce64 out rc=0 saved_path="$PATH"
+  bug156_check_stubs
+  unset -f go
+  DERPER_TEST_GO_INSTALL_DIR="$case_tmp/go"
+  mkdir -p "$DERPER_TEST_GO_INSTALL_DIR/bin"
+  printf '#!/bin/sh\nprintf "go version go1.27.5 linux/arm64\\n"\n' >"$DERPER_TEST_GO_INSTALL_DIR/bin/go"
+  chmod 755 "$DERPER_TEST_GO_INSTALL_DIR/bin/go"
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  if command -v go >/dev/null 2>&1; then PATH="$saved_path"; fail '测试前置 PATH 不应含 Go'; fi
+  BIN_PATH="$case_tmp/missing-derper"
+  check_derper_status() { DERPER_BIN=0 DERPER_SERVICE_PRESENT=0 DERPER_RUNNING=0 PURE_IP_OK=0 DESIRED_CONFIG_OK=0 DERPER_VERIFY_CLIENTS_EFFECTIVE=0 PORT_TLS_OK=0 PORT_STUN_OK=0; }
+  _run_with_progress() {
+    printf '%s\n' "$*" >>"$case_tmp/go-calls"
+    if [[ "$*" == *'go list -m'* ]]; then printf 'tailscale.com|v1.104.6|1.27.3|\n'; fi
+  }
+  out=$(main --check --ip 8.8.8.8 --derper-version "$requested" --goproxy https://proxy.invalid --gosumdb sum.golang.google.cn 2>&1) || rc=$?
+  PATH="$saved_path"
+  [[ "$rc" -eq 0 ]] || fail "自装 Go 可发现时 check 不应失败：rc=$rc out=$out"
+  [[ "$out" != *'解析状态=unavailable'* && "$out" == *'模块=v1.104.6'* ]] || fail "check 入口漏检自装 Go：$out"
+  [[ -s "$case_tmp/go-calls" ]] || fail '发现 Go 后应执行目标模块解析'
+}
+
 test_bug159_install_does_not_repeat_failed_prepare() {
   local requested=3b273a64cef3fe6d3d495afae7bb6a553344ce64 out rc=0
   BIN_PATH=/bin/bash DERPER_VERSION="$requested" LOCAL_BINARY=''
@@ -2974,6 +2998,7 @@ tests=(
   test_bug163_iter1_vm_runtime_fixture_isolates_config
   test_bug164_iter1_vm_gosumdb_uses_valid_verifier
   test_bug158_check_without_usable_go_is_explicitly_unverified
+  test_bug175_reopen_check_entry_discovers_installed_go
   test_bug159_install_does_not_repeat_failed_prepare
   test_bug160_short_tag_sha_does_not_become_source_commit
   test_bug156_check_upgrade_queries_module_once

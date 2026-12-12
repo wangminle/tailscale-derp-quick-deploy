@@ -37,8 +37,11 @@ test_unit_matching_detects_config_drift() {
   VERIFY_CLIENTS_MODE="on"
   SECURITY_LEVEL="standard"
 
-  local unit
+  local unit hardening
   unit=$'[Service]\nUser=derper\n# 安全加固（级别：standard）\nExecStart=/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478 -verify-clients\n'
+  hardening=$(get_security_hardening_options 2>/dev/null)
+  hardening+=$'\n'
+  unit="${unit/ExecStart=/${hardening}ExecStart=}"
   unit_matches_desired_config "$unit" || fail "matching unit should be accepted"
 
   DERP_PORT="443"
@@ -348,8 +351,11 @@ test_unit_matching_rejects_wrong_socket_path() {
   IP_ADDR="203.0.113.10" DERP_PORT="30399" STUN_PORT="3478" INSTALL_DIR="/opt/derper"
   RUN_USER="derper" VERIFY_CLIENTS_MODE="on" SECURITY_LEVEL="standard"
   derper_supports_socket_flag() { return 0; }
-  local base good bad
+  local base good bad hardening
   base=$'[Service]\nUser=derper\n# 安全加固（级别：standard）\nExecStart=/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478 -verify-clients'
+  hardening=$(get_security_hardening_options 2>/dev/null)
+  hardening+=$'\n'
+  base="${base/ExecStart=/${hardening}ExecStart=}"
   # 正确 socket 路径应被接受
   good="${base} -socket /run/tailscale/tailscaled.sock"
   unit_matches_desired_config "$good" || fail "correct -socket path should be accepted"
@@ -541,15 +547,22 @@ test_paranoid_degraded_unit_is_accepted() {
   IP_ADDR="203.0.113.10" DERP_PORT="30399" STUN_PORT="3478" INSTALL_DIR="/opt/derper"
   RUN_USER="derper" VERIFY_CLIENTS_MODE="off" SECURITY_LEVEL="paranoid"
   derper_supports_socket_flag() { return 1; }
-  local full degraded
-  full=$'[Service]\nUser=derper\n# 安全加固（级别：paranoid）\nMemoryDenyWriteExecute=true\nExecStart=/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478\n'
+  local full degraded hardening degraded_hardening
+  hardening=$(get_security_hardening_options 2>/dev/null)
+  degraded_hardening=$(printf '%s\n' "$hardening" | grep -v '^MemoryDenyWriteExecute=')
+  hardening+=$'\n'
+  degraded_hardening+=$'\n'
+  full=$'[Service]\nUser=derper\n# 安全加固（级别：paranoid）\nExecStart=/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478\n'
+  full="${full/ExecStart=/${hardening}ExecStart=}"
   unit_matches_desired_config "$full" || fail "full paranoid unit should match"
 
   degraded=$'[Service]\nUser=derper\n# 安全加固（级别：paranoid；已禁用 MemoryDenyWriteExecute）\nExecStart=/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478\n'
+  degraded="${degraded/ExecStart=/${degraded_hardening}ExecStart=}"
   unit_matches_desired_config "$degraded" || fail "explicitly degraded paranoid unit should match"
 
   local fake_full
   fake_full=$'[Service]\nUser=derper\n# 安全加固（级别：paranoid）\nExecStart=/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478\n'
+  fake_full="${fake_full/ExecStart=/${degraded_hardening}ExecStart=}"
   unit_matches_desired_config "$fake_full" && fail "paranoid comment without MemoryDenyWriteExecute should be drift"
   ok "paranoid degraded marker is honored by config matching"
 }
@@ -1573,7 +1586,7 @@ test_healthcheck_infers_settings_from_unit() {
   VERIFY_CLIENTS_EXPLICIT=0
   SECURITY_LEVEL_EXPLICIT=0
   local unit
-  unit="ExecStart=/usr/local/bin/derper -a :443 -stun-port 40000 -hostname 8.8.8.8"$'\n'"# 安全加固（级别：basic）"
+  unit=$'[Service]\nExecStart=/usr/local/bin/derper -a :443 -stun-port 40000 -hostname 8.8.8.8\n# 安全加固（级别：basic）'
   infer_healthcheck_settings_from_unit "$unit"
   [[ "$DERP_PORT" == "443" ]] || fail "must infer DERP port 443, got $DERP_PORT"
   [[ "$STUN_PORT" == "40000" ]] || fail "must infer STUN port 40000, got $STUN_PORT"
@@ -2147,15 +2160,15 @@ test_check_pure_ip_ports_ownership_and_cert_days() {
   (
     DERPER_TEST_MODE=1 source "$SCRIPT"
     local u_new u_old u_bad
-    u_new="ExecStart=/usr/local/bin/derper -hostname 8.8.8.8 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun"
+    u_new=$'[Service]\nExecStart=/usr/local/bin/derper -hostname 8.8.8.8 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun'
     check_pure_ip_from_unit "$u_new"
     [[ "$PURE_IP_OK" -eq 1 ]] || fail "valid -a unit should set PURE_IP_OK=1"
 
-    u_old="ExecStart=/usr/local/bin/derper -hostname 8.8.8.8 -certmode manual -certdir /opt/derper/certs -http-port -1 -https-port 30399 -stun"
+    u_old=$'[Service]\nExecStart=/usr/local/bin/derper -hostname 8.8.8.8 -certmode manual -certdir /opt/derper/certs -http-port -1 -https-port 30399 -stun'
     check_pure_ip_from_unit "$u_old"
     [[ "$PURE_IP_OK" -eq 1 ]] || fail "valid -https-port unit should set PURE_IP_OK=1"
 
-    u_bad="ExecStart=/usr/local/bin/derper -hostname example.com -certmode letsencrypt -a :30399 -stun"
+    u_bad=$'[Service]\nExecStart=/usr/local/bin/derper -hostname example.com -certmode letsencrypt -a :30399 -stun'
     check_pure_ip_from_unit "$u_bad"
     [[ "$PURE_IP_OK" -eq 0 ]] || fail "domain unit must set PURE_IP_OK=0"
 
@@ -2601,6 +2614,19 @@ EOF
       fail "AUTO_UFW=1 should run ufw allow for DERP and STUN ports, got: $ufw_cmds"
     [[ "$fw_out" == *"firewall-cmd --permanent --add-port=30399/tcp"* ]] ||
       fail "firewall-cmd hint should be printed when firewall-cmd is present"
+    # 41641/udp 属于 tailscaled 的可选直连端口，只提示，绝不随 --auto-ufw 自动放行。
+    [[ "$fw_out" == *"41641/udp"* ]] ||
+      fail "firewall tips should name the optional tailscaled port 41641/udp"
+    [[ "$ufw_cmds" != *"41641"* ]] ||
+      fail "AUTO_UFW must never open the optional 41641/udp port, got: $ufw_cmds"
+    [[ "$fw_out" == *"tailscale status"* && "$fw_out" == *"NAT"* ]] ||
+      fail "41641/udp hint must point to NAT-dependent direct paths and tailscale status"
+    [[ "$fw_out" != *"无法直连"* && "$fw_out" != *"全程经 DERP"* ]] ||
+      fail "41641/udp hint must not claim that blocking it always prevents direct paths"
+    local client_out
+    client_out=$(print_client_verify_steps)
+    [[ "$client_out" == *"STUN 探测，受阻不等于 TCP 中继不可用"* ]] ||
+      fail "client guidance must distinguish STUN probes from DERP TCP relaying"
 
     # 3) runtime_checks：区域探测不等于合法客户端转发，不执行随机身份debug derp。
     command() {
@@ -3032,6 +3058,445 @@ test_bug112_harness_propagates_inner_failures() {
   ok 'BUG112: inner failure is propagated and later cases still run'
 }
 
+test_bug165_effective_unit_and_runtime_verification() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  IP_ADDR=203.0.113.10 DERP_PORT=30399 STUN_PORT=3478 INSTALL_DIR=/opt/derper
+  NODE_STATE_DIR=/opt/derper/state RUN_USER=derper VERIFY_CLIENTS_MODE=on SECURITY_LEVEL=standard
+  derper_supports_socket_flag() { return 1; }
+  local exec_args hardening unit commented dropin continued continuation
+  exec_args='/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478 -verify-clients'
+  hardening=$(get_security_hardening_options 2>/dev/null)
+  unit=$(render_derper_service_unit "$exec_args" derper derper '' "$hardening" /opt/derper/state)
+  unit_matches_desired_config "$unit" || fail '有效合并配置应匹配'
+  continuation='-certmode \'$'\n''    manual'
+  continued="${unit/-certmode manual/$continuation}"
+  unit_matches_desired_config "$continued" || fail 'ExecStart 反斜杠续行应按同一有效命令解析'
+
+  commented="${unit/ExecStart=${exec_args}/# ExecStart 仅注释提及 -verify-clients，并未启用}"
+  if unit_matches_desired_config "$commented"; then fail '注释中的 verify-clients 不得算有效配置'; fi
+  if unit_args_verify_clients "$(derper_exec_start_from_unit "$commented")"; then fail '注释不得进入有效参数'; fi
+  commented="${unit/ProtectHome=true/}"
+  if unit_matches_desired_config "$commented"; then fail '删除实际加固指令必须判定漂移'; fi
+
+  dropin="${unit}"$'\n[Service]\nExecStart=\nExecStart='"${exec_args/-verify-clients/}"$'\n'
+  if unit_matches_desired_config "$dropin"; then fail 'drop-in 撤销 verify-clients 后不得匹配目标'; fi
+  if unit_args_verify_clients "$(derper_exec_start_from_unit "$dropin")"; then fail 'drop-in 最终 ExecStart 不应含校验参数'; fi
+
+  SERVICE_PATH=$(mktemp)
+  printf '%s\n' "$unit" >"$SERVICE_PATH"
+  systemctl() {
+    if [[ "$1" == cat ]]; then printf '%s\n' "$dropin"; return 0; fi
+    return 1
+  }
+  [[ "$(read_derper_unit_content)" == "${dropin%$'\n'}" ]] || fail '应优先读取 systemd 合并后的主文件与 drop-in'
+  rm -f "$SERVICE_PATH"
+
+  local runtime_rc=0
+  systemctl() {
+    case "$1" in
+      show) printf '99999999\n' ;;
+      is-active) return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  runtime_derper_verify_clients || runtime_rc=$?
+  [[ "$runtime_rc" -eq 2 ]] || fail '无法读取实际进程参数必须返回未知'
+  DERPER_RUNNING=1 VERIFY_CLIENTS_MODE=on DERPER_VERIFY_CLIENTS_EFFECTIVE=0
+  DERPER_VERIFY_CLIENTS_RUNTIME=unknown CERT_CHECK_UNKNOWN=0 PORT_CHECK_UNKNOWN=0
+  PORT_TLS_OK=1 PORT_STUN_OK=1 CURRENT_DERPER_OWNS_PORTS=1 PORT_OWNER_DATA_AVAILABLE=1
+  PURE_IP_OK=1 DESIRED_CONFIG_OK=1 CERT_PRESENT=1 CERT_NAMING_OK=1 CERT_SAN_MATCH=1
+  CERT_EXPIRY_OK=1 CERT_KEY_MATCH=1 CERT_LIVE_MATCH=1 LIVE_CERT_CHECKED=0
+  HEALTH_SNAPSHOT_READY=1
+  if health_is_ok; then fail '运行参数未知时幂等健康门禁不得跳过纠偏'; fi
+  HEALTH_SNAPSHOT_READY=0
+  derive_health_layers
+  [[ "$H2_STATUS" == unknown ]] || fail "运行参数未知时 H2 必须为 unknown，实际 $H2_STATUS"
+
+  if [[ -r /proc/self/cmdline ]]; then
+    bash -c 'while :; do sleep 1; done' -a :30399 -verify-clients &
+    local runtime_pid=$!
+    systemctl() { printf '%s\n' "$runtime_pid"; }
+    sleep 0.1
+    runtime_derper_verify_clients || fail '实际进程参数中的 verify-clients 应被确认'
+    kill "$runtime_pid" 2>/dev/null || true
+    wait "$runtime_pid" 2>/dev/null || true
+  fi
+  ok 'BUG165: merged unit, hardening, and runtime arguments are independently verified'
+}
+
+test_adj039_go_fallback_is_current_and_pinned() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  [[ "$GO_VERSION" == 1.27.5 ]] || fail "兜底 Go 应为 1.27.5，实际 $GO_VERSION"
+  [[ "$GO_SHA256_AMD64" == 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91 ]] || fail 'linux-amd64 SHA-256 与官方清单不符'
+  [[ "$GO_SHA256_ARM64" == 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb ]] || fail 'linux-arm64 SHA-256 与官方清单不符'
+  ok 'ADJ039: Go 1.27.5 fallback and both architecture hashes are pinned'
+}
+
+test_bug174_uninstall_propagates_every_cleanup_failure() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp rc=0
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  INSTALL_DIR="$tmp/install" SERVICE_PATH="$tmp/derper.service" DEPLOY_STATE_DIR="$tmp/state"
+  HEALTHCHECK_CRON_PATH="$tmp/derper-healthcheck" HEALTHCHECK_UNIT_DIR="$tmp/units"
+  BIN_PATH="$tmp/derper" PURGE=1 PURGE_ALL=0
+  mkdir -p "$INSTALL_DIR" "$HEALTHCHECK_UNIT_DIR"
+  printf x >"$HEALTHCHECK_CRON_PATH"
+  printf x >"$HEALTHCHECK_UNIT_DIR/derper-healthcheck.timer"
+  printf x >"$HEALTHCHECK_UNIT_DIR/derper-healthcheck.service"
+  printf x >"$SERVICE_PATH"
+  require_root() { :; }
+  remove_cert_maintain_units() { return 0; }
+  remove_tls_connlimit() { return 1; }
+  systemctl() {
+    case "$1" in is-active|is-enabled|cat) return 1 ;; *) return 0 ;; esac
+  }
+  rm() {
+    local arg
+    for arg in "$@"; do
+      case "$arg" in *healthcheck*|*derper.service*|*install) return 1 ;; esac
+    done
+    command rm "$@"
+  }
+  uninstall_derper >"$tmp/out" 2>&1 || rc=$?
+  [[ "$rc" -ne 0 ]] || fail '任一清理失败时卸载不得成功'
+  [[ -e "$HEALTHCHECK_CRON_PATH" && -e "$SERVICE_PATH" && -d "$INSTALL_DIR" ]] || fail '故障夹具必须保留残留以验证报告'
+  if grep -q '完成：已卸载' "$tmp/out"; then fail '清理残留时不得输出完成'; fi
+  grep -q '卸载未完整完成' "$tmp/out" || fail '应明确报告卸载不完整'
+  if grep -q '已删除健康检查 cron' "$tmp/out"; then fail '删除失败不得输出已删除'; fi
+  ok 'BUG174: health schedule, connlimit, unit and purge failures all block uninstall success'
+}
+
+test_bug175_secure_path_discovers_existing_go_without_reinstall() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  DERPER_TEST_GO_INSTALL_DIR="$tmp/go"
+  mkdir -p "$DERPER_TEST_GO_INSTALL_DIR/bin"
+  cat >"$DERPER_TEST_GO_INSTALL_DIR/bin/go" <<'EOF'
+#!/bin/sh
+printf 'go version go1.27.5 linux/arm64\n'
+EOF
+  chmod 755 "$DERPER_TEST_GO_INSTALL_DIR/bin/go"
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  if command -v go >/dev/null 2>&1; then
+    fail '测试前置 PATH 不应包含 Go，避免依赖宿主安装'
+  fi
+  activate_installed_go || fail 'secure_path 下应发现已安装 Go'
+  [[ "$(command -v go)" == "$DERPER_TEST_GO_INSTALL_DIR/bin/go" ]] || fail '应把已安装 Go 目录加入当前进程 PATH'
+  go_toolchain_meets_min || fail '发现的 Go 应满足版本门槛'
+  apt() { return 99; }
+  curl() { return 99; }
+  ensure_go >/dev/null || fail '已有合格 Go 不得重新下载或替换'
+  ok 'BUG175: sudo-style secure_path reuses /usr/local/go without a second install'
+}
+
+test_bug176_ipv4_is_canonical_before_cert_issuance() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  IP_ADDR=8.08.08.08 ALLOW_NON_GLOBAL_IP=0
+  validate_settings >/dev/null 2>&1 || fail '前导零 IPv4 应按十进制接受'
+  [[ "$IP_ADDR" == 8.8.8.8 ]] || fail "IPv4 未规范化：$IP_ADDR"
+  INSTALL_DIR="$tmp/install" SERVICE_PATH="$tmp/derper.service" NODE_STATE_DIR="$tmp/state"
+  write_selfsigned_pair "$(derper_manual_cert_file)" "$(derper_manual_key_file)" || fail '规范化后应成功签发'
+  check_cert_status
+  [[ "$CERT_SAN_MATCH" -eq 1 && "$CERT_EXPIRY_OK" -eq 1 ]] || fail '规范化后的证书 SAN 应可持续匹配'
+  ok 'BUG176: zero-padded IPv4 is canonical and remains idempotent through certificate checks'
+}
+
+test_bug177_health_schedule_uses_absolute_paths_and_escapes_cron_percent() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp expected_metrics expected_state expected_probe
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  CONFIG_FILE='' METRICS_TEXTFILE='data/100%/derper.prom'
+  HEALTH_STATE_FILE='state/health%.json' EXTERNAL_PROBE='probe-%.sh'
+  render_healthcheck_commands /usr/local/lib/derper-deploy/deploy_derper_ip_selfsigned.sh 203.0.113.10 "$METRICS_TEXTFILE"
+  expected_metrics=$(canonical_output_path "$METRICS_TEXTFILE")
+  expected_state=$(canonical_output_path "$HEALTH_STATE_FILE")
+  expected_probe=$(canonical_output_path "$EXTERNAL_PROBE")
+  local arg found=0
+  eval "set -- ${BASH_HEALTHCHECK_CMD}"
+  for arg in "$@"; do
+    [[ "$arg" == "$expected_metrics" || "$arg" == "$expected_state" || "$arg" == "$expected_probe" ]] && found=$((found + 1))
+  done
+  [[ "$found" -eq 3 ]] || fail 'cron 命令必须统一使用绝对路径'
+  [[ "$SYSTEMD_HEALTHCHECK_EXEC" == *"${expected_metrics//%/%%}"* && "$SYSTEMD_HEALTHCHECK_EXEC" == *"${expected_probe//%/%%}"* ]] || fail 'timer 命令必须使用同一绝对路径（systemd 字面百分号写为 %%）'
+  render_healthcheck_cron_file "$tmp/cron" "$BASH_HEALTHCHECK_CMD"
+  LC_ALL=C grep -qF '100\%' "$tmp/cron" || fail 'cron 中的百分号必须转义'
+  LC_ALL=C grep -qF 'health\%.json' "$tmp/cron" || fail '状态路径中的百分号也必须转义'
+  [[ "$SYSTEMD_HEALTHCHECK_EXEC" == *'100%%'* && "$SYSTEMD_HEALTHCHECK_EXEC" != *'\%'* ]] || fail 'systemd 用 %% 转义百分号，不使用 cron 的反斜杠转义'
+  ok 'BUG177: scheduled paths are absolute and cron percent signs are escaped'
+}
+
+test_bug180_unresolved_origin_is_not_reported_as_mismatch() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  VERIFY_CLIENTS_MODE=on
+  tailscaled_daemon_revision() { printf 'c54807352ae196919497b3f8fddc3cedf88368b9\n'; }
+  derper_artifact_revision() { printf '1.104.6\n'; }
+  resolve_derper_module_version() { return 1; }
+  local rc=0 out
+  out=$(candidate_matches_running_daemon /tmp/any-derper 2>&1) || rc=$?
+  [[ "$rc" -ne 0 && "$out" == *'无法确认候选'* && "$out" == *'映射查询失败'* ]] || fail '映射不可查时应报告无法确认'
+  [[ "$out" != *'revision 不一致'* ]] || fail '未知不得误报为确定不一致'
+  resolve_derper_module_version() { printf 'v1.104.5\n'; }
+  rc=0; out=$(candidate_matches_running_daemon /tmp/any-derper 2>&1) || rc=$?
+  [[ "$rc" -ne 0 && "$out" == *'revision 不一致'* ]] || fail '成功映射到不同版本时才报告确定不一致'
+  ok 'BUG180: unresolved origin mapping is distinct from a confirmed revision mismatch'
+}
+
+test_bug181_daemon_reload_failure_invokes_rollback() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp rc=0
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  SERVICE_PATH="$tmp/derper.service" DEPLOY_STATE_DIR="$tmp/state" SECURITY_LEVEL=standard
+  systemctl() {
+    case "$1" in daemon-reload) return 1 ;; is-active) return 1 ;; *) return 0 ;; esac
+  }
+  rollback_failed_release() { printf '%s\n' "$1 $2" >"$tmp/rollback"; return 0; }
+  deploy_and_verify_derper_service "$SERVICE_PATH" $'[Service]\nExecStart=/bin/true' >"$tmp/out" 2>&1 || rc=$?
+  [[ "$rc" -ne 0 && -s "$tmp/rollback" ]] || fail '首次 daemon-reload 失败必须进入回滚'
+  grep -q 'daemon-reload 失败' "$tmp/out" || fail '应输出明确的 reload 错误'
+
+  rm -f "$tmp/rollback"; rc=0; SECURITY_LEVEL=paranoid
+  systemctl() {
+    case "$1" in
+      daemon-reload) if [[ ! -e "$tmp/reloaded" ]]; then touch "$tmp/reloaded"; return 0; fi; return 1 ;;
+      is-active) return 1 ;;
+      start|restart) return 0 ;;
+      *) return 0 ;;
+    esac
+  }
+  service_verified_running() { return 1; }
+  deploy_and_verify_derper_service "$SERVICE_PATH" $'[Service]\nMemoryDenyWriteExecute=true\nExecStart=/bin/true' >"$tmp/out2" 2>&1 || rc=$?
+  [[ "$rc" -ne 0 && -s "$tmp/rollback" ]] || fail 'paranoid 降级后的 reload 失败也必须回滚'
+  ok 'BUG181: both daemon-reload failure paths roll back instead of exiting silently'
+}
+
+test_bug182_service_user_setup_failure_stops_configuration() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  setup_service_user() { return 1; }
+  if configure_service_user_and_socket >/dev/null 2>&1; then
+    fail 'setup_service_user 失败时不得继续渲染或启动'
+  fi
+  ok 'BUG182: setup_service_user failure is propagated'
+}
+
+test_bug183_live_hash_failure_is_not_success() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  IP_ADDR=203.0.113.10 DERP_PORT=443 INSTALL_DIR=/opt/derper
+  openssl() {
+    case "${1:-}" in
+      s_client) printf -- '-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n' ;;
+      x509) return 3 ;;
+      *) return 0 ;;
+    esac
+  }
+  _timeout_run() { shift; "$@"; }
+  local out rc=0
+  out=$(live_cert_sha256_raw) || rc=$?
+  [[ "$rc" -ne 0 && -z "$out" ]] || fail '在线证书解析或哈希失败必须返回非零且空指纹'
+  ok 'BUG183: live certificate hash failures propagate'
+}
+
+test_bug184_nft_connlimit_covers_ipv4_and_ipv6() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  DERP_PORT=30399 TLS_CONNLIMIT=32
+  nft() {
+    if [[ "$1" == -f ]]; then cat >"$tmp/batch"; return 0; fi
+    return 1
+  }
+  apply_tls_connlimit_nft || fail 'nft 替身应接受双栈规则'
+  grep -q 'meter derper_tls_v4 { ip saddr' "$tmp/batch" || fail '缺少 IPv4 限流'
+  grep -q 'meter derper_tls_v6 { ip6 saddr' "$tmp/batch" || fail '缺少 IPv6 限流'
+  [[ "$(grep -c 'add rule inet' "$tmp/batch")" -eq 2 ]] || fail '应且只应提交 IPv4/IPv6 两条规则'
+  ok 'BUG184: nft connlimit covers both IPv4 and IPv6 sources'
+}
+
+test_bug185_effective_unit_user_is_last_assignment() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  SERVICE_PATH="$tmp/derper.service"
+  cat >"$SERVICE_PATH" <<'EOF'
+[Service]
+User=root
+[Service]
+User=derper
+EOF
+  RUN_USER=root RUN_USER_EXPLICIT=0 NON_INTERACTIVE=0 USE_CURRENT_USER=0 CREATE_DEDICATED_USER=0
+  [[ "$(derper_unit_run_user)" == derper ]] || fail 'LocalAPI 用户必须取最后生效的 User='
+  resolve_run_user
+  [[ "$RUN_USER" == derper && "$DEPLOYED_RUN_USER" == derper ]] || fail 'repair 必须继承 drop-in 后的有效用户'
+  ok 'BUG185: run-user resolution follows systemd last-assignment semantics'
+}
+
+test_bug192_go_flag_argument_boundaries() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local args state
+  for args in '-a :30399 -- -verify-clients' '-home -verify-clients'; do
+    state=$(unit_args_verify_state "/usr/local/bin/derper $args")
+    [[ "$state" == off ]] || fail "Go 未解析校验开关：[$args] 实际 $state"
+  done
+  for args in '-derp true -verify-clients' '-stun false -verify-clients' '- -verify-clients' \
+    '-derp=maybe -verify-clients' '-unrecognized -verify-clients' \
+    '-verify-clients -c' '-home "two words" -verify-clients' '-home $ARG -verify-clients'; do
+    state=$(unit_args_verify_state "/usr/local/bin/derper $args")
+    [[ "$state" == invalid ]] || fail "无法确认的 unit 参数不得判定开启：[$args] 实际 $state"
+  done
+  for args in '-a :30399 -http-port -1 -c /opt/derper/derper.json -derp=true -verify-clients' \
+    '--a=:30399 --verify-clients=true' \
+    '-verify-clients -- -verify-clients=false'; do
+    unit_args_verify_clients "/usr/local/bin/derper $args" || fail "Go 应解析到有效校验开关：[$args]"
+  done
+  VERIFY_CLIENTS_EXPLICIT=0 VERIFY_CLIENTS_MODE=on
+  infer_healthcheck_settings_from_unit $'[Service]\nExecStart=/usr/local/bin/derper -derp true -verify-clients'
+  [[ "$VERIFY_CLIENTS_MODE" == on ]] || fail '手工误写不得让健康检查自动降级为不要求客户端校验'
+  [[ "$(verify_clients_state_from_args runtime -derp true -verify-clients)" == off ]] ||
+    fail '运行时必须在独立布尔值处停止解析'
+  [[ "$(verify_clients_state_from_args runtime -verify-clients positional -verify-clients=false)" == on ]] ||
+    fail '运行时停止解析前已经生效的校验值必须保留'
+
+  if [[ -r /proc/self/cmdline ]]; then
+    local runtime_pid rc ready_dir i
+    ready_dir=$(mktemp -d)
+    trap 'if [[ -n "${runtime_pid:-}" ]]; then kill "$runtime_pid" 2>/dev/null || true; wait "$runtime_pid" 2>/dev/null || true; fi; rm -rf "$ready_dir"' EXIT
+    # 用一个带换行的未知开关，确保读取 /proc 时没有将它拆成两个参数。
+    READY_DIR="$ready_dir" bash -c 'printf x >"$READY_DIR/ready"; while :; do sleep 1; done' \
+      $'-derp\n-verify-clients' -verify-clients &
+    runtime_pid=$!
+    for ((i=0; i<100; i++)); do
+      [[ -s "$ready_dir/ready" ]] && break
+      sleep 0.02
+    done
+    [[ -s "$ready_dir/ready" ]] || fail '测试进程未就绪'
+    systemctl() { printf '%s\n' "$runtime_pid"; }
+    rc=0; runtime_derper_verify_clients || rc=$?
+    [[ "$rc" == 2 ]] || fail "进程内未知开关不能拆成多行误判为开启，实际 rc=$rc"
+    kill "$runtime_pid" 2>/dev/null || true
+    wait "$runtime_pid" 2>/dev/null || true
+    rm -rf "$ready_dir"
+    trap - EXIT
+  fi
+  ok 'BUG192: Go flag boundaries and runtime argv are preserved'
+}
+
+test_bug165_last_verify_clients_value_wins() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local args state
+  for args in '-verify-clients' '-verify-clients=true' '--verify-clients' '-verify-clients=false -verify-clients' '-verify-clients=1'; do
+    unit_args_verify_clients "/usr/local/bin/derper -a :30399 $args" || fail "应判为开启：$args"
+  done
+  for args in '' '-verify-clients=false' '-verify-clients -verify-clients=false' '-verify-clients=true -verify-clients=0' '-verify-clients -verify-clients=F'; do
+    if unit_args_verify_clients "/usr/local/bin/derper -a :30399 $args"; then fail "最终值为关闭或缺省，不得判为开启：[$args]"; fi
+  done
+  state=$(unit_args_verify_state '/usr/local/bin/derper -verify-clients=maybe')
+  [[ "$state" == invalid ]] || fail "非法布尔值应为 invalid，实际 $state"
+  if unit_args_verify_clients '/usr/local/bin/derper -verify-clients=maybe'; then fail '非法布尔值不得判为开启'; fi
+  [[ "$(verify_clients_state_from_args runtime -a :1 -verify-clients -verify-clients=false)" == off ]] || fail '运行参数后者生效（先开后关）'
+  [[ "$(verify_clients_state_from_args runtime -a :1 -verify-clients=false -verify-clients)" == on ]] || fail '运行参数后者生效（先关后开）'
+
+  IP_ADDR=203.0.113.10 DERP_PORT=30399 STUN_PORT=3478 INSTALL_DIR=/opt/derper
+  NODE_STATE_DIR=/opt/derper/state RUN_USER=derper SECURITY_LEVEL=standard
+  derper_supports_socket_flag() { return 1; }
+  local exec_args hardening unit
+  exec_args='/usr/local/bin/derper -c /opt/derper/state/derper.json -hostname 203.0.113.10 -certmode manual -certdir /opt/derper/certs -http-port -1 -a :30399 -stun -stun-port 3478'
+  hardening=$(get_security_hardening_options 2>/dev/null)
+  VERIFY_CLIENTS_MODE=on
+  unit=$(render_derper_service_unit "$exec_args -verify-clients -verify-clients=false" derper derper '' "$hardening" /opt/derper/state)
+  if unit_matches_desired_config "$unit"; then fail 'unit 先开后关时不得匹配 verify-clients=on'; fi
+  unit=$(render_derper_service_unit "$exec_args -verify-clients=false -verify-clients" derper derper '' "$hardening" /opt/derper/state)
+  unit_matches_desired_config "$unit" || fail 'unit 先关后开时有效值为开启，应匹配'
+  VERIFY_CLIENTS_MODE=off
+  unit=$(render_derper_service_unit "$exec_args -verify-clients -verify-clients=false" derper derper '' "$hardening" /opt/derper/state)
+  unit_matches_desired_config "$unit" || fail 'off 模式下最终值为关闭应匹配'
+  unit=$(render_derper_service_unit "$exec_args -verify-clients" derper derper '' "$hardening" /opt/derper/state)
+  if unit_matches_desired_config "$unit"; then fail 'off 模式下最终值为开启不得匹配'; fi
+
+  if [[ -r /proc/self/cmdline ]]; then
+    local runtime_pid rc
+    for args in '-verify-clients -verify-clients=false' '-verify-clients=false -verify-clients=false'; do
+      # shellcheck disable=SC2086
+      bash -c 'while :; do sleep 1; done' -a :30399 $args &
+      sleep 0.1
+      runtime_pid=$!
+      systemctl() { printf '%s\n' "$runtime_pid"; }
+      rc=0; runtime_derper_verify_clients || rc=$?
+      [[ "$rc" -eq 1 ]] || fail "实际进程最终关闭校验时必须判为未开启：[$args] rc=$rc"
+      kill "$runtime_pid" 2>/dev/null || true
+      wait "$runtime_pid" 2>/dev/null || true
+    done
+    bash -c 'while :; do sleep 1; done' -a :30399 -verify-clients=false -verify-clients &
+    runtime_pid=$!
+    sleep 0.1
+    systemctl() { printf '%s\n' "$runtime_pid"; }
+    runtime_derper_verify_clients || fail '先关后开的实际进程应判为开启'
+    kill "$runtime_pid" 2>/dev/null || true
+    wait "$runtime_pid" 2>/dev/null || true
+  fi
+  ok 'BUG165 reopen: repeated -verify-clients flags use the last effective value in unit and runtime'
+}
+
+test_bug178_continuation_joins_with_a_space() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local unit parsed
+  unit=$'[Service]\nExecStart=/bin/true -certmode\\\n    manual -verify-clients\n'
+  parsed=$(derper_exec_start_from_unit "$unit")
+  [[ "$parsed" == *'-certmode manual'* && "$parsed" != *'-certmodemanual'* ]] || fail "无前置空格的续行必须以空格连接：[$parsed]"
+  unit=$'[Service]\nExecStart=/bin/true -certmode \\\n    manual -verify-clients\n'
+  parsed=$(derper_exec_start_from_unit "$unit")
+  [[ "$parsed" == *'-certmode'*'manual'* && "$parsed" != *'-certmodemanual'* ]] || fail "有前置空格的续行解析错误：[$parsed]"
+  unit=$'[Service]\nExecStart = /bin/true -a :1\n'
+  [[ "$(derper_exec_start_from_unit "$unit")" == '/bin/true -a :1' ]] || fail 'ExecStart = 两侧空白应被接受'
+  ok 'BUG178 reopen: continuation lines are joined with a single space'
+}
+
+test_bug185_user_assignment_allows_spaces_around_equals() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local unit
+  unit=$'[Service]\nExecStart=/bin/true\nUser=tester\nUser = nobody\n'
+  [[ "$(unit_directive_value "$unit" User)" == nobody ]] || fail 'User = 带空白时必须取最后赋值'
+  unit=$'[Service]\nUser =  derper  \n'
+  [[ "$(unit_directive_value "$unit" User)" == derper ]] || fail '值两侧空白应被去除'
+  unit=$'[Service]\nUser=tester\nUser =\n'
+  [[ -z "$(unit_directive_value "$unit" User)" ]] || fail '空赋值应重置 User'
+  ok 'BUG185 reopen: unit directives tolerate whitespace around the equals sign'
+}
+
+test_bug190_purge_all_removes_non_executable_binary() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp mode rc
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  systemctl() { case "$1" in is-enabled|is-active|cat) return 1 ;; *) return 0 ;; esac; }
+  remove_tls_connlimit() { :; }
+  require_root() { :; }
+  for mode in 755 644 000; do
+    BIN_PATH="$tmp/binary" PURGE=1 PURGE_ALL=1 INSTALL_DIR="$tmp/remove" SYSTEMD_UNIT_DIR="$tmp/units" HEALTHCHECK_UNIT_DIR="$tmp/units"
+    HEALTHCHECK_PROGRAM_DIR="$tmp/health" HEALTHCHECK_CRON_PATH="$tmp/cron" SERVICE_PATH="$tmp/unit" DEPLOY_STATE_DIR="$tmp/deploy"
+    : >"$BIN_PATH"; chmod "$mode" "$BIN_PATH"
+    rc=0; uninstall_derper >"$tmp/out" 2>&1 || rc=$?
+    [[ ! -e "$BIN_PATH" && ! -L "$BIN_PATH" ]] || fail "权限 $mode 的二进制必须被清理"
+    [[ "$rc" -eq 0 ]] || fail "清理成功时卸载应返回 0（mode=$mode rc=$rc）：$(tail -3 "$tmp/out")"
+  done
+  ok 'BUG190 reopen: purge-all removes binaries regardless of execute permission'
+}
+
+test_bug191_systemd_percent_is_escaped_independently_of_cron() {
+  DERPER_TEST_MODE=1 source "$SCRIPT"
+  local tmp
+  tmp=$(mktemp -d); trap "rm -rf '$tmp'" EXIT
+  [[ "$(systemd_escape_arg 'data/%n/derper.prom')" == '"data/%%n/derper.prom"' ]] || fail "systemd 字面百分号必须写成 %%：$(systemd_escape_arg 'data/%n/derper.prom')"
+  [[ "$(systemd_escape_arg 'plain/path')" == plain/path ]] || fail '普通路径不应被改写'
+  CONFIG_FILE='' METRICS_TEXTFILE='/var/lib/data/%n/derper.prom'
+  render_healthcheck_commands /usr/local/lib/derper-deploy/deploy_derper_ip_selfsigned.sh 203.0.113.10 "$METRICS_TEXTFILE"
+  [[ "$SYSTEMD_HEALTHCHECK_EXEC" == *'/var/lib/data/%%n/derper.prom'* ]] || fail "systemd 命令必须双写百分号：$SYSTEMD_HEALTHCHECK_EXEC"
+  render_healthcheck_cron_file "$tmp/cron" "$BASH_HEALTHCHECK_CMD"
+  grep -qF '/var/lib/data/\%n/derper.prom' "$tmp/cron" || fail 'cron 仍须独立使用反斜杠转义'
+  if grep -qF '%%' "$tmp/cron"; then fail 'cron 不得出现 systemd 的双百分号'; fi
+  ok 'BUG191: systemd percent escaping stays separate from cron escaping'
+}
+
 failed=0
 run_case() {
   local rc
@@ -3051,6 +3516,24 @@ run_case() {
 # 默认按序执行全部用例；传参可单独运行指定用例（用于定位与变异验证）。
 cases=(
   test_bug112_harness_propagates_inner_failures
+  test_bug165_effective_unit_and_runtime_verification
+  test_adj039_go_fallback_is_current_and_pinned
+  test_bug174_uninstall_propagates_every_cleanup_failure
+  test_bug175_secure_path_discovers_existing_go_without_reinstall
+  test_bug176_ipv4_is_canonical_before_cert_issuance
+  test_bug177_health_schedule_uses_absolute_paths_and_escapes_cron_percent
+  test_bug180_unresolved_origin_is_not_reported_as_mismatch
+  test_bug181_daemon_reload_failure_invokes_rollback
+  test_bug182_service_user_setup_failure_stops_configuration
+  test_bug183_live_hash_failure_is_not_success
+  test_bug184_nft_connlimit_covers_ipv4_and_ipv6
+  test_bug185_effective_unit_user_is_last_assignment
+  test_bug165_last_verify_clients_value_wins
+  test_bug192_go_flag_argument_boundaries
+  test_bug178_continuation_joins_with_a_space
+  test_bug185_user_assignment_allows_spaces_around_equals
+  test_bug190_purge_all_removes_non_executable_binary
+  test_bug191_systemd_percent_is_escaped_independently_of_cron
   test_no_crlf_and_syntax
   test_source_does_not_run_main
   test_source_survives_unset_user

@@ -1,7 +1,7 @@
 # Tailscale DERP Quick Deploy Script
 
 > **Language / 语言**: [English](#english) | [中文](#中文)  
-> **Version / 版本**: `0.3.0` · `bash scripts/deploy_derper_ip_selfsigned.sh --version`
+> **Version / 版本**: `0.3.2` · `bash scripts/deploy_derper_ip_selfsigned.sh --version`
 
 维护入口 / Maintenance: [配置、CLI、本地导入、JSON、H0～H3 与证书轮换](docs/MAINTENANCE_CN.md) · [English guide](docs/MAINTENANCE_EN.md)。测试套件分工与命名约定见 [tests/README.md](tests/README.md)；生产迁移、隔离 Tailnet 真写和真实外部客户端验收单独记录。
 
@@ -18,7 +18,7 @@ This project provides a **fully automated Tailscale DERP relay service deploymen
 #### Core Objectives
 
 1. **Zero-Domain Deployment**: Build DERP relay with just a public IP, no domain purchase needed
-2. **Security-First**: Auto-generate IP-based self-signed certificates with certificate fingerprint (`CertName`) verification, eliminating the need for insecure `InsecureForTests` flag
+2. **Security-First**: Auto-generate IP-based RSA-3072/SHA-256 self-signed certificates with certificate fingerprint (`CertName`) verification, eliminating the need for insecure `InsecureForTests` flag
 3. **Out-of-the-Box**: Complete deployment from dependency installation to service startup with a single command
 4. **Hardened Operations**: Built-in security hardening, health checks, and Prometheus metrics export (best for test/home/small-scale; validate thoroughly before critical Tailnets)
 
@@ -247,7 +247,7 @@ Deploy and `--check` read `tailscale debug derp-map` with Python 3 for a read-on
 | `prepare` / `apply` / `cancel` | Prepare a candidate certificate, switch it after `--accept-cert-rotation`, or discard it. `--yes` does not confirm rotation | Candidate files under the deploy-state directory; live service unchanged until apply | Planned fingerprint rotation; see [the maintenance guide](docs/MAINTENANCE_EN.md) |
 | `--enable-auto-maintain` / `--disable-auto-maintain` | Record or clear on-host automatic renewal. Credentials stay in `/etc/derper/policy-api.env` (root, mode 0600), never in `deploy.conf` | Independent `derper-cert-maintain` timer, or its removal | Conditional auto-renewal when write scope and a Tailnet target are ready; GET/validate is not write permission |
 
-`--uninstall` also removes the health-check timer/cron, certificate-maintain service/timer, and `--tls-connlimit` rules (the stable copy under `/usr/local/lib/derper-deploy` is kept). Remaining maintain unit files, enabled state, or running state exit non-zero and do not report completion. `--relax-socket-perms` restores the original socket mode when the script exits.
+`--uninstall` also removes the health-check timer/cron, certificate-maintain service/timer, and `--tls-connlimit` rules (the stable copy under `/usr/local/lib/derper-deploy` is kept). Any remaining scheduler, firewall rule, unit, binary, or managed directory makes uninstall exit non-zero without reporting completion. `--relax-socket-perms` restores the original socket mode when the script exits.
 
 **Prometheus Metrics Example:**
 
@@ -507,7 +507,8 @@ fi
    - A self-signed certificate is verified via `CertName` fingerprint pinning only; it is not suitable for browser-facing services.
 
 5. **Host & Tailnet Hardening** (the real risk of a public relay is the host itself):
-   - Cloud security group inbound: only `DERP TLS` + `STUN` ports; never open `22/tcp` to `0.0.0.0/0`.
+   - Cloud security group inbound: only `DERP TLS` + `STUN` ports by default; never open `22/tcp` to `0.0.0.0/0`.
+   - `41641/udp` is tailscaled's WireGuard/disco port (not derper's) and stays closed by default: DERP TCP relaying still works, while direct paths may still succeed through NAT traversal and outbound UDP. Open it when you want to improve direct connectivity to this host; verify actual paths with `tailscale status`. The script never adds that rule.
    - Use system OpenSSH (`sshd`) over the Tailnet, or restrict source IPs and disable password authentication; keep the cloud VNC/console as fallback. This script does not enable the separate Tailscale SSH feature (`--ssh`) or invoke `tailscale ssh`.
    - Do **not** restrict egress: tailscaled needs the control plane and official DERP/STUN probes.
    - Single-purpose host: run only derper + tailscaled; enable automatic security updates (`unattended-upgrades` / `dnf-automatic`).
@@ -555,7 +556,7 @@ Whether you're an **individual user quickly setting up a testing environment** o
 #### 核心目标
 
 1. **零域名部署**：无需购买域名，仅凭公网 IP 即可搭建 DERP 中继
-2. **安全优先**：自动生成基于 IP 的自签证书，使用证书指纹（`CertName`）验证，无需不安全的 `InsecureForTests` 标记
+2. **安全优先**：自动生成基于 IP 的 RSA-3072/SHA-256 自签证书，使用证书指纹（`CertName`）验证，无需不安全的 `InsecureForTests` 标记
 3. **开箱即用**：一条命令完成从依赖安装到服务启动的全流程
 4. **运维加固**：内置安全加固、健康检查、监控指标导出（适合测试/家用/小规模；关键 Tailnet 请先完成集成验证）
 
@@ -784,7 +785,7 @@ root 构建缓存（`GOPATH`、`GOMODCACHE`、`GOCACHE`）默认持久保存在 
 | `prepare` / `apply` / `cancel` | 生成候选证书、确认后切换，或丢弃候选。`--yes` 不能代替 `--accept-cert-rotation` | 部署状态目录中的候选；apply 前不切换正在运行的服务 | 计划内指纹轮换；详见 [维护指南](docs/MAINTENANCE_CN.md) |
 | `--enable-auto-maintain` / `--disable-auto-maintain` | 登记或关闭同机自动换证。凭据只放 `/etc/derper/policy-api.env`（root、0600），不进入 deploy.conf | 独立 `derper-cert-maintain` timer，或将其删除 | 写授权与 Tailnet 目标就绪时的条件式自动维护；GET/validate 成功不能证明可写 |
 
-`--uninstall` 会同时删除健康检查 timer/cron、证书维护 service/timer 与 `--tls-connlimit` 规则（`/usr/local/lib/derper-deploy` 下的稳定副本保留）。维护 unit 文件、启用或运行状态残留时退出非零，不报告完成。`--relax-socket-perms` 在脚本退出时恢复 socket 原权限。
+`--uninstall` 会同时删除健康检查 timer/cron、证书维护 service/timer 与 `--tls-connlimit` 规则（`/usr/local/lib/derper-deploy` 下的稳定副本保留）。任何调度、限流规则、unit、二进制或受管目录残留都会使卸载退出非零，不报告完成。`--relax-socket-perms` 在脚本退出时恢复 socket 原权限。
 
 **Prometheus 指标示例：**
 
@@ -1044,7 +1045,8 @@ fi
    - 自签证书仅通过 `CertName` 指纹固定校验，不适用于面向浏览器的服务。
 
 5. **主机与 Tailnet 加固**（公网中继的真正风险在主机本身）：
-   - 云安全组入方向只放行 DERP TLS + STUN 两个端口，`22/tcp` 绝不对 `0.0.0.0/0` 开放。
+   - 云安全组入方向默认只放行 DERP TLS + STUN 两个端口，`22/tcp` 绝不对 `0.0.0.0/0` 开放。
+   - `41641/udp` 是 tailscaled 的 WireGuard/disco 端口（不是 derper 端口），默认不放行：DERP TCP 中继照常工作，本机与对端仍可能通过 NAT 穿透和出站 UDP 建立直连；需要提高本机直连成功率时再放行，实际路径以 `tailscale status` 为准。脚本不会自动添加该规则。
    - 使用系统 OpenSSH（`sshd`）经 Tailnet 传输，或限源 IP + 禁用密码登录，保留云厂商 VNC/控制台兜底。本脚本不启用独立的 Tailscale SSH 功能（`--ssh`），也不调用 `tailscale ssh`。
    - 出方向不要收紧：tailscaled 需要访问控制面与官方 DERP/STUN 探测。
    - 单机单用途：只跑 derper + tailscaled；开启自动安全更新（`unattended-upgrades` / `dnf-automatic`）。

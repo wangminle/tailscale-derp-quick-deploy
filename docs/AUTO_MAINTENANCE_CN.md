@@ -94,7 +94,7 @@ sudo cat /var/lib/derper-deploy/maintenance/status
 sudo journalctl -u derper-cert-maintain.service -n 50 --no-pager
 ```
 
-应确认 `intent=enabled`、`scheduler_state=ready`，service 使用稳定副本与正确的维护 `target.conf`。默认每日执行，默认提前30天维护；短期证书及显式提前天数规则见[维护手册](MAINTENANCE_CN.md#证书轮换与条件式自动维护)。oneshot 执行结束后 inactive/dead 可以是正常状态，应结合 `Result`、退出码和持久结果判断。
+应确认 `intent=enabled`、`scheduler_state=ready`，service 使用稳定副本与正确的维护 `target.conf`。默认每日执行，未显式设置时提前量为证书有效期的10%（向上取整、至少1天、最多30天）；短期证书及显式提前天数规则见[维护手册](MAINTENANCE_CN.md#证书轮换与条件式自动维护)。oneshot 执行结束后 inactive/dead 可以是正常状态，应结合 `Result`、退出码和持久结果判断。
 
 需要立即执行一次检查时，可以手动启动 service；**若证书已临期，这会执行真实换证和策略写入**：
 

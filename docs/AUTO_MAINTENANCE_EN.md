@@ -94,7 +94,7 @@ sudo cat /var/lib/derper-deploy/maintenance/status
 sudo journalctl -u derper-cert-maintain.service -n 50 --no-pager
 ```
 
-Confirm `intent=enabled` and `scheduler_state=ready`, and that the service uses the stable copy with the correct maintenance `target.conf`. The default schedule is daily, with a default renewal lead time of 30 days. See the [maintenance guide](MAINTENANCE_EN.md) for short-lived certificates and explicit lead-time rules. An inactive/dead oneshot can be normal after execution; interpret it together with `Result`, the exit code and the persisted result.
+Confirm `intent=enabled` and `scheduler_state=ready`, and that the service uses the stable copy with the correct maintenance `target.conf`. The default schedule is daily. Unless explicitly set, the renewal lead time is 10% of the certificate lifetime, rounded up and bounded to 1–30 days. See the [maintenance guide](MAINTENANCE_EN.md) for short-lived certificates and explicit lead-time rules. An inactive/dead oneshot can be normal after execution; interpret it together with `Result`, the exit code and the persisted result.
 
 To check immediately, start the service manually. **If renewal is already due, this performs real certificate rotation and policy writes:**
 

@@ -5,7 +5,7 @@
 > This is the detailed English user guide (technical reference). For the simplified Chinese quickstart now used as the main README, go to `../README.md`. For the Chinese user guide, see `REFERENCE_CN.md` in this folder.
 
 > **Script File**: `deploy_derper_ip_selfsigned.sh`  
-> **Current Version**: 0.3.0 (2026-10-29)\
+> **Current Version**: 0.3.2 (2026-12-12)\
 > **Show version**: `bash scripts/deploy_derper_ip_selfsigned.sh --version`
 
 ![Linux](https://img.shields.io/badge/OS-Linux-blue?logo=linux&logoColor=white)
@@ -55,6 +55,7 @@ Note: This mode is only for local functional verification and cannot serve as a 
 ### Hardware & Network
 - A Linux host with **public IPv4** (cloud server or home broadband device accessible from the internet)
 - Ports must be accessible: `DERP_PORT/tcp` (default 30399), `STUN_PORT/udp` (default 3478)
+- Optional: `41641/udp` (tailscaled's WireGuard/disco port, not derper's). Leaving it closed does not affect relaying; open it only when this host needs direct paths to peers
 - Use `--derp-port` to choose another unused TCP port. Keep the cloud security group, host firewall, and derpMap `DERPPort` in sync. Port 443 can work better on restricted networks, but may conflict with an HTTPS service.
 - Outbound network access to Go module proxy (for China mainland, configure `GOPROXY` and `GOSUMDB`)
 
@@ -200,7 +201,7 @@ Pre-check outputs several key items, their meanings and solutions (in order of a
 - Certificate (exists/SAN matches IP/not expiring within 30 days)
   - Any is 0: Re-run script (or `--repair`) to re-sign certificate; if IP changed ensure `--ip` points to new IP; if missing openssl, install first.
 - Client verification mode
-  - on: Enables `-verify-clients`, requires local tailscaled to be logged in (recommended). For testing only, use `--no-verify-clients` temporarily (not recommended long-term).
+  - on: Enables `-verify-clients`, requires local tailscaled to be logged in (recommended). Merged systemd configuration, actual process arguments, and LocalAPI access as the derper service user are checked separately; unreadable process arguments produce unknown rather than a healthy result. For testing only, use `--no-verify-clients` temporarily (not recommended long-term).
 - Running user (user and group for service execution)
   - Shows which user/group will run derper service (e.g., `derper (group: derper)`)
   - Default is the current login user; for production, prefer `--dedicated-user` (or customize with `--user`)
@@ -237,6 +238,8 @@ Common paths:
                           Actual target resolution/build determines success; no homepage gate or auto-switch
 --gosumdb <VALUE>         Go checksum database, e.g.: sum.golang.google.cn
 --gotoolchain <MODE>      go toolchain policy, default auto (fetches the target-required toolchain)
+                          Missing/old base Go falls back to official Go 1.27.5 with a pinned SHA-256
+                          Later sudo calls discover /usr/local/go/bin/go without reinstalling a suitable version
 
 --no-verify-clients       Disable client verification (not enabled by default; testing only)
 --force-verify-clients    Force enable client verification (default behavior)
@@ -258,11 +261,11 @@ prepare | apply | cancel | maintain
                           Candidate prepare / confirmed switch / discard / on-host maintain; see the maintenance guide
 --enable-auto-maintain    Record automatic renewal and install the independent timer when write scope and a Tailnet target are ready
 --disable-auto-maintain   Return to manual mode and remove the maintain timer
---lead-days <int>         Days before expiry to rotate; default 30 (shrunk for short-lived certs); explicit values must fit the lifetime
+--lead-days <int>         Days before expiry to rotate; default 10% of lifetime (min 1, max 30); explicit values must fit the lifetime; judged on actual remaining seconds, and must be below the lifetime when auto-maintenance is enabled (1-day certificates cannot use it)
 --policy-credential FILE  Root credential file, default /etc/derper/policy-api.env
 --tailnet NAME            Target Tailnet, required for auto-maintain; a local login is not write permission
 --relax-socket-perms      Temporarily chmod tailscaled socket to 0666 (emergency only; restored on exit)
---tls-connlimit N         Cap concurrent DERP TLS connections per source IP (nft/iptables connlimit)
+--tls-connlimit N         Cap concurrent DERP TLS connections per source IP (nft covers IPv4/IPv6; iptables fallback covers IPv4 only)
                           Explicit 0 removes installed rules; omit the flag to leave existing rules
                           A failed install keeps the previous rules and returns non-zero; a failed or partial removal with explicit 0 also returns non-zero
                           Incompatible with --health-check/--check/--dry-run
@@ -289,6 +292,7 @@ prepare | apply | cancel | maintain
                           If --metrics-textfile cannot be written, the summary is still printed but the exit code is 1 and the old metrics file is left unchanged
                           Cannot be combined with --check/--dry-run/--repair/--force/--uninstall/--recover-interrupted
 --metrics-textfile <P>    Export health check as Prometheus text metrics to path P
+                          Scheduler installation makes metric/state/probe paths absolute and escapes % for cron
                           (requires --health-check or --install-healthcheck-cron; use with node_exporter)
 --uninstall               Stop and uninstall derper systemd service (keep binary and certificates; also removes the health-check timer/cron, certificate-maintain service/timer, and --tls-connlimit rules;
                           the health-check stable copy under /usr/local/lib/derper-deploy is kept and can be removed manually).
@@ -302,7 +306,7 @@ prepare | apply | cancel | maintain
 
 > Compatibility: Script prioritizes new `-a :<PORT>` for listening; falls back to old parameter `-https-port <PORT>` if unsupported. If the installed derper does not support `-stun-port`, the script only permits the default port 3478; any other STUN port causes an explicit error and abort.
 
-> Idempotency note: The script skips installation only when the existing pure-IP derper unit matches the requested parameters (IP, DERP/STUN ports, run user, security level, client verification), ports are healthy, the certificate uses upstream `<ip>.crt/.key` naming, matches the IP, is not expiring soon, live fingerprint matches disk, and (when the target is not `latest`) the installed derper version matches the target; otherwise it repairs on demand (including reinstalling derper when needed).
+> Idempotency note: The script skips installation only when the existing pure-IP derper unit matches the requested parameters (IP, DERP/STUN ports, run user, security level, client verification), ports are healthy, the certificate uses upstream `<ip>.crt/.key` naming, matches the IP, is currently valid (including notBefore), live fingerprint matches disk, and (when the target is not `latest`) the installed derper version matches the target; otherwise it repairs on demand (including reinstalling derper when needed).
 
 ---
 
@@ -523,6 +527,25 @@ service iptables save
 
 **Note**: Don't forget to also open these ports in your cloud provider's security groups (AWS, Alibaba Cloud, etc.).
 
+### The third port: 41641/udp (optional, closed by default)
+
+`41641` is tailscaled's default port (`--port` changes it) and carries the WireGuard data plane and disco probes. It is **not a derper port**, so it never appears in the DERP/STUN rules above. With `-verify-clients` enabled by default, a local tailscaled runs on the deploy host, so this UDP listener is normally present.
+
+- Closed: DERP TCP relaying still works, and this server may still form direct paths through NAT traversal and outbound UDP. Check actual paths with `tailscale status`.
+- Open: this can improve the success rate of direct paths to the server, at the cost of one more public UDP endpoint that answers probes. A blocked STUN/UDP probe does not imply that DERP/TCP relaying is unavailable.
+- Neither the script nor `--auto-ufw` adds this rule. Add it by hand and append `UDP 41641` to the cloud security group inbound rules when you need it:
+
+```bash
+# UFW
+ufw allow 41641/udp
+
+# firewalld
+firewall-cmd --permanent --add-port=41641/udp && firewall-cmd --reload
+
+# iptables
+iptables -I INPUT -p udp --dport 41641 -j ACCEPT
+```
+
 ---
 
 ## Troubleshooting
@@ -619,12 +642,13 @@ Example output (excerpt):
 ✅ Configuration: current unit matches requested parameters
 ✅ Certificate: live service matches the on-disk certificate
 ✅ Certificate: naming is compatible with derper manual mode (<hostname>.crt/.key)
-✅ Client verification: tailscaled is running
+✅ Client verification runtime arguments: -verify-clients confirmed
+✅ LocalAPI: access as the derper service user confirmed
 ✅ Certificate: 287 days remaining
 ℹ️  Resource: derper memory RSS ~3 MiB
 ```
 
-An unknown result is shown as a ⚠️ line (for example "Certificate: no permission to confirm" or "Client verification: enabled, but it cannot be confirmed that the derper service user can use tailscaled LocalAPI") and returns exit code 2. After the caller (often root) succeeds, the script switches to the unit `User=` and actually requests LocalAPI; socket ownership, permission bits, or the caller's own access are only hints, not substitutes. If that identity switch cannot be performed, the result is unknown.
+An unknown result is shown as a ⚠️ line (for example "Certificate: no permission to confirm" or "Client verification runtime arguments: unable to read actual process arguments; state unknown") and returns exit code 2. After the caller (often root) succeeds, the script switches to the unit `User=` and actually requests LocalAPI; socket ownership, permission bits, or the caller's own access are only hints, not substitutes. If that identity switch cannot be performed, the result is unknown.
 
 Prometheus metrics sample (text file content):
 
@@ -697,7 +721,7 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh --uninstall --purge
 sudo bash scripts/deploy_derper_ip_selfsigned.sh --uninstall --purge-all
 ```
 
-Note: Uninstall doesn't affect Tailscale itself (tailscaled, clients etc.). To remove together, use the distro's normal method. Ordinary uninstall and `--purge` keep the health-check stable copy and the maintenance script copy. `--purge-all` removes the stable program and status (default directory `/usr/local/lib/derper-deploy/`, including the cron fallback directory), plus the maintenance script copy and `target.conf`, and removes empty directories. Unrelated user files remain; a symlink program directory or failed deletion returns non-zero. If a maintain service/timer file, enabled state, or running state remains, the rest of cleanup still continues, but the command exits non-zero and does not report completion.
+Note: Uninstall doesn't affect Tailscale itself (tailscaled, clients etc.). To remove together, use the distro's normal method. Ordinary uninstall and `--purge` keep the health-check stable copy and the maintenance script copy. `--purge-all` removes the stable program and status (default directory `/usr/local/lib/derper-deploy/`, including the cron fallback directory), plus the maintenance script copy and `target.conf`, and removes empty directories. Unrelated user files remain; a symlink program directory or failed deletion returns non-zero. Cleanup continues after failures, but any remaining health or maintenance scheduler, firewall rule, main unit, binary, or managed directory makes the command exit non-zero without reporting completion.
 
 ---
 

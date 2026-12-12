@@ -46,7 +46,7 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh repair --ip YOUR_PUBLIC_IP
 sudo bash scripts/deploy_derper_ip_selfsigned.sh recover
 ```
 
-health/status 的退出码：0 表示所请求范围通过，1 表示确认故障或结果写入失败，2 表示未知、采集受限或旧指标过期。未知优先于同时存在的确认故障；各层状态仍分别保留。0 的检查范围须结合 H3 字段判断。derpmap 在本地身份未验证（未知）时退出 2，身份确认失败时退出 1。
+health/status 的退出码：0 表示所请求范围通过，1 表示确认故障或结果写入失败，2 表示未知、采集受限或旧指标过期。未知优先于同时存在的确认故障；各层状态仍分别保留。0 的检查范围须结合 H3 字段判断。derpmap 在本地身份未验证（未知）时退出 2，身份确认失败时退出 1；可信片段已成功输出时退出 0，不受无关指标陈旧或其他层未知影响。
 
 ## deploy.conf
 
@@ -167,7 +167,9 @@ DERP/STUN 值为 ok/failed；全通过退出0，确认失败且报告对应faile
 
 自动维护必须配置非空、非全空白的 `TS_TAILNET`，可由部署配置或独立凭据文件提供；未配置时不请求 OAuth 或策略 API，显式 `--enable-auto-maintain` 会报错且不安装 timer。有效目标会保存到定时配置。
 
-`--lead-days` 或配置文件中的 `CERT_LEAD_DAYS` 都算显式设置，必须在最终证书有效期内，越界会拒绝。CLI 仍可覆盖配置文件中的提前天数或证书有效期；只有没有显式提供提前天数时，默认 30 天才会随短期证书自动收紧。
+`--lead-days` 或配置文件中的 `CERT_LEAD_DAYS` 都算显式设置，必须在最终证书有效期内，越界会拒绝。CLI 仍可覆盖配置文件中的提前天数或证书有效期。未显式提供时，提前量为证书有效期的 10%（向上取整，至少 1 天、最多 30 天）；7 天证书默认提前 1 天，不会签发后立即进入维护。
+
+启用或执行自动维护时，提前天数必须严格小于证书有效期。1 天证书仍可手动签发和轮换，但不能自动维护。旧 timer 的配置不满足该条件时，更新后的脚本会在修改证书或访问策略 API 前退出失败；可修正配置并重新启用以刷新 timer 使用的脚本副本，或使用 `maintain --disable-auto-maintain` 停用。
 
 apply 会在更新云端指纹前检查安装根目录是否为符号链接，正式切换事务前再次检查；目录不安全时拒绝操作，保留原证书、私钥和候选。
 
@@ -181,12 +183,12 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh apply --ip YOUR_PUBLIC_IP --acc
 sudo bash scripts/deploy_derper_ip_selfsigned.sh cancel
 ```
 
-prepare 只写入 `$DEPLOY_STATE_DIR/cert-rotation/` 的候选和片段，不切换正在运行的服务。改变 `--cert-days` 不会复用旧有效期的候选。apply 在确认后切换本地证书；目标 IP、Region、端口、证书有效期或已记录的 Tailnet 与 prepare 不一致，或候选尚未生效、已过期、剩余不足 1 小时时拒绝，须重新 prepare。成功切换后旧证书归档到 systemd unit 旁的 `.certs-archive`，只有未完成事务才会在下次命令自动恢复。服务原先在运行时，切换后要确认进程仍在运行且实际加载的指纹与新证书一致，否则恢复旧证书并不记为已应用。未配置云端写授权时，部署摘要会说明人工维护步骤，安装本身不失败。
+prepare 只写入 `$DEPLOY_STATE_DIR/cert-rotation/` 的候选和片段，不切换正在运行的服务。若现有证书或私钥是符号链接，会先验证 SAN、有效期和公钥匹配，再把原字节物化为 root 管理的普通文件并重建兼容链接；指纹和服务身份不变，重复 prepare/apply 不再陷入拒绝循环。改变 `--cert-days` 不会复用旧有效期的候选。apply 在确认后切换本地证书；目标 IP、Region、端口、证书有效期或已记录的 Tailnet 与 prepare 不一致，或候选尚未生效、已过期、剩余不足 1 小时时拒绝，须重新 prepare。成功切换后旧证书归档到 systemd unit 旁的 `.certs-archive`，只有未完成事务才会在下次命令自动恢复。服务原先在运行时，切换后要确认进程仍在运行且实际加载的指纹与新证书一致，否则恢复旧证书并不记为已应用。未配置云端写授权时，部署摘要会说明人工维护步骤，安装本身不失败。
 
-自动模式下，若上次云端写入成功但读回失败或进程中断，再次 apply/maintain 会核验云端指定 Region 的唯一目标及当前候选指纹；确认云端已采用该候选后继续本地切换，不重复提交。目标歧义或冲突仍拒绝操作。
+自动模式下，若上次云端写入成功但读回失败或进程中断，再次 apply/maintain 会核验云端指定 Region 的唯一目标及当前候选指纹；确认云端已采用该候选后继续本地切换，不重复提交。补丁、重试、读回和反向补偿都要求节点位于指定 `derpMap.Regions[region].Nodes`，`HostName`、显式 `IPv4`、`DERPPort` 与本地一致，显式 `STUNPort` 也必须一致；缺失、重复或冲突均拒绝自动写入并转人工。
 
 自动模式下，本地切换失败后，只有确认磁盘旧证书与原运行服务的实际旧指纹都已恢复，才基于最新策略和 ETag 反向撤回本节点 CertName；原先停止的服务保持停止。若无法确认旧服务恢复，脚本保留云端指纹并记录 `unknown / needs_coordination / needs_manual=1`，定时入口也保留该原因，需人工协调。云端只有在策略可解析且确认没有本节点时才跳过补偿；重复 HostName、Region 不匹配、CertName 缺失或策略无法解析一律转人工，不把空值当成“无需补偿”。证书归档失败时同样先处理本地恢复，再决定云端补偿，不等到退出清理才恢复。
 
-云端 secret 放在独立文件，不写入日志或 derper 环境。默认路径 `/etc/derper/policy-api.env`，root 所有、权限 0600，字段仅 `TS_TAILNET`、`TS_API_CLIENT_ID`、`TS_API_CLIENT_SECRET`、`TS_API_BASE`、`TS_API_TOKEN`、`POLICY_SOURCE`。维护配置可以记录该文件路径，但不记录 secret。`POLICY_SOURCE=gitops` 时脚本拒绝直接写云端，避免与仓库发布双写。GET 或 validate 成功不能证明可写。自动提交要求 GET 带回 ETag，并用 `If-Match` 提交；HTTP 412 或 validate 错误都不会切换本地证书。
+云端 secret 放在独立文件，不写入日志、derper 环境或 curl 进程参数；OAuth 正文与策略正文经标准输入传递，Bearer 经受限配置描述符传递。`TS_API_BASE` 必须使用 HTTPS，HTTP 仅允许回环测试地址且禁止经代理转发。默认路径 `/etc/derper/policy-api.env`，root 所有、权限 0600，字段仅 `TS_TAILNET`、`TS_API_CLIENT_ID`、`TS_API_CLIENT_SECRET`、`TS_API_BASE`、`TS_API_TOKEN`、`POLICY_SOURCE`。维护配置可以记录该文件路径，但不记录 secret。`POLICY_SOURCE=gitops` 时脚本拒绝直接写云端，避免与仓库发布双写。GET 或 validate 成功不能证明可写。自动提交要求 GET 带回 ETag，并用 `If-Match` 提交；HTTP 412 或 validate 错误都不会切换本地证书。
 
 显式 `--enable-auto-maintain` 且写授权齐全时，脚本把维护程序原子复制到部署状态目录，写出带节点、端口、有效期、提前天数、内网放行、运行用户、客户端校验和凭据路径的 `target.conf`，再 `daemon-reload` 并 `enable --now`。unit 与脚本副本拒绝符号链接。timer 执行的是部署状态目录里的脚本副本而不是原脚本；升级部署脚本后需再次执行带 `--enable-auto-maintain` 的命令刷新副本，否则定时任务会继续运行旧版脚本。timer 已启用且处于 active 之后，才把自动维护记为 ready。启用失败保持未知，不宣称已就绪。`--disable-auto-maintain` 才撤销登记并删除 timer；`maintain --disable-auto-maintain` 优先持久化停用并移除调度，本次不执行换证；删除失败返回非零并记录 `scheduler_state=failed`。一次临时授权未知不会取消已启用意图。`cancel` 只丢弃候选，不要求公网 IP，也不打印部署向导。每天的 `maintain` 不重复打印安装说明，成功换证后也不重新登记调度或覆盖 `success_replaced`。普通卸载保留维护副本；`--purge-all` 才删除该副本和 `target.conf`。卸载 derper 时也会删除维护 unit 和证书归档；`daemon-reload` 失败，或 unit 文件、启用、运行状态残留时退出非零，不报告完成。每次执行会重验条件；确定未到期或条件不足不替换旧证书。无法计算到期时间时非零退出，记录原因并标记需人工，不写成 `idle`。已成功应用的候选不会在下一周期复用。失败只记本机 journal 和 `$(deploy_state_root)/maintenance/status`。当前没有站外通知。隔离 Tailnet 的真实策略写入与独立客户端复验仍待办。

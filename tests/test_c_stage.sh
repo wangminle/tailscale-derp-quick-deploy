@@ -113,7 +113,7 @@ assert json.load(open(sys.argv[1]))['result']=='failed'
 PY
 }
 test_single_collection_json() {
-  IP_ADDR=203.0.113.11 OUTPUT_FORMAT=json
+  IP_ADDR=203.0.113.11 OUTPUT_FORMAT=json VERIFY_CLIENTS_MODE=off
   infer_ip_from_existing_deployment() { :; }
   infer_healthcheck_settings_from_unit() { :; }
   validate_settings() { return 0; }
@@ -261,6 +261,7 @@ test_local_import_keeps_requested_version() {
   [[ "$DERPER_VERSION" == v1.104.2 ]] || fail '本地固定版本被自动改写'
 }
 test_json_outputs_keep_stdout_clean_when_ip_inferred() {
+  VERIFY_CLIENTS_MODE=off
   # 文档示例是不带 --ip 的 status --format json；IP 从 unit 推断时提示只能走 stderr。
   check_os_environment() { :; }
   systemctl() { return 0; }
@@ -679,7 +680,72 @@ test_derpmap_unknown_identity_exits_2() {
   set -e
   [[ "$rc" == 2 && ! -s "$tmp/main-map.json" ]] || fail "derpmap 主流程未知身份应退出 2：rc=$rc $(cat "$tmp/main-map.err")"
 }
-selected=(test_config_precedence test_config_is_data test_command_conflicts test_json_escape test_probe_contract test_metrics_freshness test_snapshot_outputs_and_gate test_state_atomicity_and_last_success test_single_collection_json test_import_elf_version_hash_and_publish test_probe_timeout_and_stale test_rollback_does_not_restart_twice test_old_and_new_modes_equivalent test_config_nul_and_no_implicit_execution test_json_remains_valid_on_metrics_write_failure test_root_probe_path_trust test_probe_path_trust_rejects_untrusted_paths test_local_import_keeps_requested_version test_json_outputs_keep_stdout_clean_when_ip_inferred test_import_failure_aborts_before_mutation test_degraded_observation_does_not_roll_back test_fresh_install_rollback_reports_complete test_validate_arg_combos_explain_rejections test_json_number_accepts_safe_region_id test_derpmap_unknown_identity_exits_2)
+test_bug187_derpmap_success_exit_ignores_unrelated_unknown_layers() {
+  VERIFY_CLIENTS_MODE=off ALLOW_NON_GLOBAL_IP=1
+  check_os_environment() { :; }
+  systemctl() { return 0; }
+  openssl() { return 0; }
+  ss() { return 0; }
+  precheck_region_id_conflict() { return 0; }
+  check_tailscale_status() { TS_RUNNING=0; }
+  check_derper_status() {
+    DERPER_BIN=1 DERPER_SERVICE_PRESENT=1 DERPER_RUNNING=1 PURE_IP_OK=1 DESIRED_CONFIG_OK=1
+    DERPER_VERIFY_CLIENTS_EFFECTIVE=0 PORT_TLS_OK=1 PORT_STUN_OK=1 CURRENT_DERPER_OWNS_PORTS=1
+  }
+  check_cert_status() { CERT_PRESENT=1 CERT_NAMING_OK=1 CERT_SAN_MATCH=1 CERT_EXPIRY_OK=1; }
+  check_live_cert_status() {
+    LIVE_CERT_CHECKED=1 CERT_LIVE_MATCH=1
+    HEALTH_LIVE_SHA256=$(printf '%064d' 7); HEALTH_CERT_SHA256=$HEALTH_LIVE_SHA256
+  }
+  cert_days_remaining() { echo 120; }
+  METRICS_SOURCE="$tmp/stale.prom"
+  printf 'derper_metrics_unixtime 1\n' >"$METRICS_SOURCE"
+  local rc=0
+  (main derpmap --ip 203.0.113.11 --metrics-source "$METRICS_SOURCE") >"$tmp/map.json" 2>"$tmp/map.err" || rc=$?
+  [[ "$rc" -eq 0 ]] || fail "可信 derpMap 已输出时不得因无关指标陈旧退出 $rc：$(cat "$tmp/map.err")"
+  python3 - "$tmp/map.json" <<'PY'
+import json,sys
+s=json.load(open(sys.argv[1]))
+assert s['Regions']['900']['Nodes'][0]['IPv4']=='203.0.113.11'
+PY
+}
+test_bug188_derpmap_invalid_inputs_fail_without_fragment() {
+  command -v python3 >/dev/null 2>&1 || { echo 'skip - 无 python3'; return 0; }
+  VERIFY_CLIENTS_MODE=off ALLOW_NON_GLOBAL_IP=1
+  check_os_environment() { :; }
+  systemctl() { return 0; }
+  openssl() { return 0; }
+  ss() { return 0; }
+  precheck_region_id_conflict() { return 0; }
+  check_tailscale_status() { TS_RUNNING=0; }
+  check_derper_status() {
+    DERPER_BIN=1 DERPER_SERVICE_PRESENT=1 DERPER_RUNNING=1 PURE_IP_OK=1 DESIRED_CONFIG_OK=1
+    DERPER_VERIFY_CLIENTS_EFFECTIVE=0 PORT_TLS_OK=1 PORT_STUN_OK=1 CURRENT_DERPER_OWNS_PORTS=1
+  }
+  check_cert_status() { CERT_PRESENT=1 CERT_NAMING_OK=1 CERT_SAN_MATCH=1 CERT_EXPIRY_OK=1; }
+  check_live_cert_status() {
+    LIVE_CERT_CHECKED=1 CERT_LIVE_MATCH=1
+    HEALTH_LIVE_SHA256=$(printf '%064d' 7); HEALTH_CERT_SHA256=$HEALTH_LIVE_SHA256
+  }
+  cert_days_remaining() { echo 120; }
+  local rc region bytes
+  for region in nope 0 -3 9007199254740992; do
+    rc=0; (main derpmap --ip 203.0.113.11 --region-id "$region") >"$tmp/map.json" 2>"$tmp/map.err" || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "非法 Region ID ${region} 不得返回成功"
+    bytes=$(wc -c <"$tmp/map.json")
+    [[ "$bytes" -eq 0 ]] || fail "非法 Region ID ${region} 时标准输出必须留空，实际 ${bytes} 字节"
+  done
+  rc=0; (main derpmap --ip 203.0.113.11 --derp-port 70000) >"$tmp/map.json" 2>/dev/null || rc=$?
+  [[ "$rc" -ne 0 && ! -s "$tmp/map.json" ]] || fail '非法端口不得输出 derpMap'
+  rc=0; (main derpmap --ip 203.0.113.11 --region-id 900) >"$tmp/map.json" 2>"$tmp/map.err" || rc=$?
+  [[ "$rc" -eq 0 ]] || fail "合法 Region 900 应成功：$(cat "$tmp/map.err")"
+  python3 -m json.tool "$tmp/map.json" >/dev/null || fail '合法输入必须输出可解析 JSON'
+  # 与片段无关的校验失败（运行用户）不得阻断片段。
+  rc=0; (main derpmap --ip 203.0.113.11 --user 'Bad User') >"$tmp/map.json" 2>/dev/null || rc=$?
+  [[ "$rc" -eq 0 ]] && python3 -m json.tool "$tmp/map.json" >/dev/null || fail "与片段无关的运行用户校验不应阻断 derpMap（rc=$rc）"
+}
+
+selected=(test_bug187_derpmap_success_exit_ignores_unrelated_unknown_layers test_bug188_derpmap_invalid_inputs_fail_without_fragment test_config_precedence test_config_is_data test_command_conflicts test_json_escape test_probe_contract test_metrics_freshness test_snapshot_outputs_and_gate test_state_atomicity_and_last_success test_single_collection_json test_import_elf_version_hash_and_publish test_probe_timeout_and_stale test_rollback_does_not_restart_twice test_old_and_new_modes_equivalent test_config_nul_and_no_implicit_execution test_json_remains_valid_on_metrics_write_failure test_root_probe_path_trust test_probe_path_trust_rejects_untrusted_paths test_local_import_keeps_requested_version test_json_outputs_keep_stdout_clean_when_ip_inferred test_import_failure_aborts_before_mutation test_degraded_observation_does_not_roll_back test_fresh_install_rollback_reports_complete test_validate_arg_combos_explain_rejections test_json_number_accepts_safe_region_id test_derpmap_unknown_identity_exits_2)
 selected+=(test_bug067_first_install_stops_before_cleanup test_bug066_known_ports_block_degraded_gate test_bug071_ignoring_term_probe_is_bounded test_bug072_root_rejects_untrusted_state_ancestors test_bug073_directory_state_target_is_rejected test_bug074_state_metrics_aliases_are_rejected test_bug075_success_history_is_bound_to_scope test_bug076_config_region_matches_cli_range)
 [[ $# == 0 ]] || selected=("$@")
 failed=0

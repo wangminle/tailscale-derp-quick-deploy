@@ -1,6 +1,22 @@
 # Changelog
 
-## [Unreleased]
+## [0.3.2] - 2026-12-12
+
+- Fix the CHK-088 findings: BUG-192 follows Go flag boundaries for positional, Boolean, and value-taking arguments and preserves the live process's argument boundaries; BUG-193 blocks existing timers whose renewal lead time equals the certificate lifetime, while preserving manual issuance and disabling; TST-045 waits for the S2 fixture process to execute the old binary before replacing it. Add two regressions.
+- Acceptance reopen fixes (CHK-086): BUG-165 resolves repeated `-verify-clients` flags by Go flag semantics, last value wins, in the unit and in the live process, so on-then-off no longer reports healthy; BUG-172 normalizes an omitted or zero policy `STUNPort`/`DERPPort` to 3478/443 before comparing with the local target and writes nothing on mismatch; BUG-168 decides rotation from actual remaining seconds and rejects auto-maintenance for 1-day certificates; BUG-171 refuses directory or symlink record and status paths and verifies the replacement; BUG-175 activates the self-installed Go at every entry; BUG-178 joins continuation lines with one space; BUG-185 accepts whitespace around `User =`. Newly fixed: BUG-188 (derpmap exits non-zero with empty stdout for an invalid Region, port, or IP), BUG-189 (prepare refuses a symlinked install root before touching the certificate layout), BUG-190 (full purge removes a non-executable binary by existence), BUG-191 (literal percent signs in systemd paths are written as `%%`, independent of cron's `\%`).
+- Add 13 red-then-green regressions: main suite 125, review regressions 118, C-stage 35, D-stage 101. Ubuntu 24.04 passes all 434 cases; macOS passes 125 main and 101 D-stage cases. The original acceptance reproduction scripts were re-run against the fixed snapshot and pass item by item.
+
+- Fix the remaining 12 defects in BUG-174–187: aggregate uninstall cleanup failures; reuse installed Go under sudo `secure_path`; canonicalize IPv4 octets; use absolute health-schedule paths and escape cron percent signs; distinguish unknown origin from confirmed mismatch; roll back `daemon-reload` failures; propagate service-user setup and live-fingerprint failures; apply nft limits to IPv4 and IPv6; honor the last effective `User=`; safely materialize linked certificate pairs before rotation; and return the derpMap rendering result after successfully emitting trusted JSON.
+- Add 12 targeted regressions, bringing the main suite to 120, C-stage to 34, and D-stage to 95. Cover uninstall residue, Go reinstall prevention, SAN idempotence, schedule paths, rollback calls, dual-stack rules, linked-certificate materialization, and derpMap JSON behavior.
+- Verification: macOS passes 120 main and 95 D-stage cases. Ubuntu 24.04 arm64 passes all 421 cases, including two C root cases and five real S2 permission/lock checks, plus ShellCheck error-level and Bash syntax checks. Disposable-VM, real-cloud GD, and independent-client H3 acceptance remain under their existing tasks.
+
+## [0.3.1] - 2026-12-12
+
+- Fix BUG-165–173: verify client admission through merged systemd configuration, actual process arguments, and LocalAPI separately; keep OAuth secrets, Bearer tokens, and policy bodies out of curl arguments; reject non-loopback cleartext HTTP and parse the final HTTP status across proxy/1xx responses without requiring options unavailable in RHEL 8's curl. Bind cloud rotation to the exact Region path, address, and ports. Check certificate notBefore/notAfter for health, default short-lived certificate lead time to 10% of lifetime (bounded to 1–30 days), validate candidate SAN/key/time/fingerprint before reuse, and propagate transaction/status write failures.
+- Use RSA-3072/SHA-256 for newly issued and rotated certificates while retaining full-certificate SHA-256 pins; existing certificates need no emergency rotation. Upgrade the base Go fallback to official Go 1.27.5 with pinned linux-amd64/linux-arm64 SHA-256 values. The actual derper build toolchain is still verified independently against the target module.
+- Verification: macOS passes 110 main, 94 D-stage, and 26 Python cases. Ubuntu 24.04 arm64 passes 402 non-root cases plus 7 root-specific cases (409 total), ShellCheck error-level checks, and Bash syntax checks. A real-curl loopback fixture completes OAuth, ETag submission, read-back, and local rotation. Disposable-VM, real-cloud GD, and independent-client H3 acceptance remain under their existing acceptance tasks.
+
+- Complete DOC-029/030: document the third port `41641/udp` as tailscaled's WireGuard/disco port rather than a derper port. It stays closed by default without affecting DERP TCP relaying; direct paths still depend on NAT traversal, outbound UDP, and peers, and are verified with `tailscale status`. Blocked STUN does not imply failed TCP relaying. The script only mentions it, `--auto-ufw` still opens DERP/STUN only, the English/Chinese README and REFERENCE files explain the boundary and manual commands, and the main suite asserts the hint exists and is never auto-opened.
 
 - Fix BUG-158–160: when Go is missing or base Go is older than 1.21, check explicitly marks the target build path unverified without querying Origin through an old toolchain or failing otherwise usable read-only checks solely for that reason. Formal installation honors an existing resolution failure without repeating the network query or error. Keep the final source commit unknown when a short annotated-tag object SHA matches the original revision prefix but evidence is ambiguous. Add three red-green regressions; real VM acceptance remains tracked by TST-039.
 
@@ -868,6 +884,6 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh \
 
 **Contributors**: Thanks to architects for professional advice
 
-**Update Date**: 2026-10-29
+**Update Date**: 2026-12-12
 
-**Version**: 0.3.0
+**Version**: 0.3.2

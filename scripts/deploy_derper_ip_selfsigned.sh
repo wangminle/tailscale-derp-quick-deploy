@@ -9,8 +9,8 @@
 set -euo pipefail
 
 # 脚本自身版本（与 docs/CHANGELOG_*.md、仓库根目录 VERSION 保持同步）
-SCRIPT_VERSION="0.3.0"
-SCRIPT_VERSION_DATE="2026-10-29"
+SCRIPT_VERSION="0.3.2"
+SCRIPT_VERSION_DATE="2026-12-12"
 
 # 默认端口
 DERP_PORT="30399"        # DERP TLS 端口
@@ -19,6 +19,7 @@ STUN_PORT="3478"         # STUN 端口（UDP）
 STUN_PORT_EXPLICIT=0
 CERT_DAYS="365"          # 自签证书有效期（天）
 CERT_DAYS_MAX="365000"   # 约 1000 年，避免超大数字在 Bash 算术中溢出
+CERT_RSA_BITS="3072"     # 新签发与轮换证书的 RSA 模数位数
 INSTALL_DIR="/opt/derper" # 安装/证书目录，root 管理
 BIN_PATH="/usr/local/bin/derper"
 # 节点私钥在 StateDirectory；安装树父目录不交给服务用户写。
@@ -38,9 +39,9 @@ GOTOOLCHAIN_ARG="auto"         # auto|local（默认 auto 以满足 >=1.25）
 # Go 版本配置（用于 ensure_go 自动安装）
 # GOTOOLCHAIN=auto 需要 Go >= 1.21；发行版 apt 包（如 Ubuntu 22.04 的 1.18）不够。
 MIN_GO_VERSION="1.21"
-GO_VERSION="1.22.6"
-GO_SHA256_AMD64="999805bed7d9039ec3da1a53bfbcafc13e367da52aa823cb60b68ba22d44c616"
-GO_SHA256_ARM64="c15fa895341b8eaf7f219fada25c36a610eb042985dc1a912410c1c90098eaf2"
+GO_VERSION="1.27.5"
+GO_SHA256_AMD64="174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
+GO_SHA256_ARM64="6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
 
 # derper 版本（默认 latest，可通过 --derper-version 指定确定性版本）
 DERPER_VERSION="${DERPER_VERSION:-latest}"
@@ -109,7 +110,9 @@ CHECK_ONLY=0             # --check 别名（等价于 --dry-run）
 ALLOW_NON_GLOBAL_IP=0    # 是否放行私有/保留/文档等非全局可路由 IP（仅内网测试）
 ALLOW_REGION_ID_CONFLICT=0 # 是否显式允许共用/替换已占用 RegionID
 DESIRED_CONFIG_OK=0      # 当前 systemd unit 是否与本次目标参数一致
-DERPER_VERIFY_CLIENTS_EFFECTIVE=0 # 当前已部署 unit 是否启用了 -verify-clients
+DERPER_VERIFY_CLIENTS_EFFECTIVE=0 # 当前运行配置已确认启用 -verify-clients
+DERPER_VERIFY_CLIENTS_CONFIGURED=0 # systemd 合并配置中是否启用
+DERPER_VERIFY_CLIENTS_RUNTIME=unknown # enabled|disabled|unknown
 CURRENT_DERPER_OWNS_PORTS=0       # 当前监听端口是否来自已运行的 derper 服务
 
 # 新增：健康检查 / 卸载 / 指标导出
@@ -235,7 +238,7 @@ C/D阶段入口（旧参数继续支持）：
   prepare | apply | cancel | maintain
   --enable-auto-maintain    在写授权、Tailnet 目标和调度条件齐全时记录本节点自动换证
   --disable-auto-maintain   关闭自动换证，保留人工路径
-  --lead-days N             到期前提前天数，默认 30（随短期证书收紧），显式值须在有效期内
+  --lead-days N             到期前提前天数，默认有效期 10%（至少 1 天、最多 30 天），显式值须在有效期内
   --policy-credential FILE  root 凭据文件，默认 /etc/derper/policy-api.env
   --tailnet NAME            目标 Tailnet，自动维护必填；不把本机登录当成写授权
   --config FILE             显式读取CONFIG_VERSION=1白名单配置，CLI优先
@@ -679,7 +682,7 @@ parse_args() {
 
 # 参数组合互斥/依赖校验：避免“静默取一个分支”或“选项被忽略”的误用。
 validate_arg_combos() {
-  local err=0
+  local err=0 cert_days_norm
   health_output_paths_are_distinct || err=1
   case "$SUBCOMMAND" in
     deploy)
@@ -706,12 +709,22 @@ validate_arg_combos() {
     err=1
   fi
   if [[ "${CERT_LEAD_DAYS_EXPLICIT:-0}" -ne 1 && "$CERT_DAYS" =~ ^[0-9]+$ && "$CERT_LEAD_DAYS" =~ ^[0-9]+$ ]]; then
-    if ! decimal_in_closed_range "$CERT_LEAD_DAYS" 1 "$CERT_DAYS"; then
-      CERT_LEAD_DAYS=$CERT_DAYS
+    if decimal_in_closed_range "$CERT_DAYS" 1 "$CERT_DAYS_MAX"; then
+      cert_days_norm=$(_decimal_norm "$CERT_DAYS")
+      CERT_LEAD_DAYS=$(( (cert_days_norm + 9) / 10 ))
+      [[ "$CERT_LEAD_DAYS" -le 30 ]] || CERT_LEAD_DAYS=30
+      [[ "$CERT_LEAD_DAYS" -ge 1 ]] || CERT_LEAD_DAYS=1
     fi
   fi
   if [[ ! "$CERT_LEAD_DAYS" =~ ^[0-9]+$ ]] || ! decimal_in_closed_range "$CERT_LEAD_DAYS" 1 "${CERT_DAYS}"; then
     echo "[错误] --lead-days 必须是 1 到证书有效期 ${CERT_DAYS} 天之间的整数，当前：${CERT_LEAD_DAYS}" >&2
+    err=1
+  elif { [[ "${ENABLE_AUTO_MAINTAIN}" -eq 1 ]] ||
+         [[ "${CERT_MAINTAIN}" -eq 1 && "${DISABLE_AUTO_MAINTAIN}" -ne 1 ]]; } &&
+       _decimal_ge "$CERT_LEAD_DAYS" "$CERT_DAYS"; then
+    # 提前天数不小于有效期时，新证书一签发就已进入维护窗口，会每次运行都换证。
+    # 1 天证书的默认提前天数为 1，因此自动维护至少需要 2 天有效期。
+    echo "[错误] 自动维护要求 --lead-days（当前 ${CERT_LEAD_DAYS}）小于证书有效期 --cert-days（当前 ${CERT_DAYS}）；1 天有效期的证书不支持自动维护，请使用至少 2 天。" >&2
     err=1
   fi
   if [[ "$OUTPUT_FORMAT" != text && "$OUTPUT_FORMAT" != json ]]; then
@@ -1134,7 +1147,8 @@ explain_go_module_failure() {
 
 prepare_derper_version_model() {
   reset_derper_version_model "$DERPER_VERSION"
-  if ! command -v go >/dev/null 2>&1 || ! go_toolchain_meets_min; then
+  activate_installed_go || true
+  if ! go_present_and_meets_min; then
     DERPER_VERSION_RESOLUTION_STATE=unavailable
     echo "[提示] 本机 Go 缺失或低于 ${MIN_GO_VERSION}，目标模块与工具链尚未验证；正式安装会先准备 Go 再重新解析。" >&2
     return 1
@@ -1221,7 +1235,7 @@ derper_binary_needs_install() {
       # commit 恰好是发布标签时，Go 记录规范标签而非伪版本。
       # 主流程先解析一次并保留完整模型；后续同源、安装与候选门禁共用该证据。
       if [[ "${DERPER_VERSION_RESOLUTION_STATE:-uninitialized}" == unresolved ]]; then
-        if ! command -v go >/dev/null 2>&1 || ! go_toolchain_meets_min; then
+        if ! go_present_and_meets_min; then
           # 此时尚未执行 ensure_go；缺 Go 或 Go 过旧无法预先核对同源身份，静默交由安装阶段补齐后重新解析。
           echo "[提示] 本机 Go 缺失或低于 ${MIN_GO_VERSION}，暂无法核对已安装 derper 的同源身份；将在安装阶段准备 Go 后重新解析。" >&2
         elif prepare_derper_version_model; then
@@ -1380,6 +1394,7 @@ validate_settings() {
       return 1
     fi
   done
+  IP_ADDR="$((10#$o1)).$((10#$o2)).$((10#$o3)).$((10#$o4))"
 
   # 全局可路由校验：正式部署模式拒绝私有/保留/文档/组播等非公网地址；
   # 内网测试必须通过 --allow-non-global-ip 显式放行。
@@ -1590,11 +1605,10 @@ infer_healthcheck_settings_from_unit() {
     fi
   fi
   if [[ "${VERIFY_CLIENTS_EXPLICIT:-0}" -ne 1 ]]; then
-    if printf '%s\n' "$content" | grep -qE -- '(^|[[:space:]])-verify-clients([[:space:]]|$)'; then
-      VERIFY_CLIENTS_MODE="on"
-    else
-      VERIFY_CLIENTS_MODE="off"
-    fi
+    case "$(unit_args_verify_state "$(derper_exec_start_from_unit "$content")")" in
+      on) VERIFY_CLIENTS_MODE=on ;;
+      off) VERIFY_CLIENTS_MODE=off ;;
+    esac
   fi
   if [[ "${SECURITY_LEVEL_EXPLICIT:-0}" -ne 1 ]]; then
     local lvl=""
@@ -1672,10 +1686,37 @@ parse_go_version() {
 }
 
 # 当前 PATH 中的 go 是否满足 MIN_GO_VERSION（GOTOOLCHAIN=auto 的下限）。
+installed_go_executable() {
+  printf '%s/bin/go\n' "${DERPER_TEST_GO_INSTALL_DIR:-/usr/local/go}"
+}
+
+activate_installed_go() {
+  local current="" installed="" installed_bin
+  if command -v go >/dev/null 2>&1; then
+    current=$(parse_go_version "$(GOTOOLCHAIN=local go version 2>/dev/null || true)")
+    if [[ -n "$current" ]] && ver_ge "$current" "${MIN_GO_VERSION}"; then
+      return 0
+    fi
+  fi
+  installed_bin=$(installed_go_executable)
+  [[ -x "$installed_bin" ]] || return 1
+  installed=$(parse_go_version "$(GOTOOLCHAIN=local "$installed_bin" version 2>/dev/null || true)")
+  [[ -n "$installed" ]] && ver_ge "$installed" "${MIN_GO_VERSION}" || return 1
+  export PATH="$(dirname "$installed_bin"):$PATH"
+}
+
 go_toolchain_meets_min() {
+  activate_installed_go || true
   local have
   have=$(parse_go_version "$(GOTOOLCHAIN=local go version 2>/dev/null || true)")
   [[ -n "$have" ]] && ver_ge "$have" "${MIN_GO_VERSION}"
+}
+
+# 入口统一先激活脚本自行安装的 Go（sudo 的 secure_path 可能不含 /usr/local/go/bin），
+# 再判断 go 是否存在且满足下限；check/安装等入口不得因 PATH 缺失漏检自装 Go。
+go_present_and_meets_min() {
+  activate_installed_go || true
+  command -v go >/dev/null 2>&1 && go_toolchain_meets_min
 }
 
 # 版本比较：ver_ge A B => A >= B ?
@@ -1794,13 +1835,152 @@ get_derper_unit_path() {
 }
 
 read_derper_unit_content() {
-  local unit
+  local unit content=""
+  if command -v systemctl >/dev/null 2>&1; then
+    content=$(systemctl cat derper 2>/dev/null || true)
+  fi
+  if [[ -n "$content" ]]; then
+    printf '%s\n' "$content"
+    return 0
+  fi
   unit=$(get_derper_unit_path)
   if [[ -n "$unit" && -f "$unit" ]]; then
     cat "$unit" 2>/dev/null || true
-  elif command -v systemctl >/dev/null 2>&1; then
-    systemctl cat derper 2>/dev/null || true
   fi
+}
+
+derper_exec_start_from_unit() {
+  printf '%s\n' "$1" | awk '
+    function finish_continuation(    piece) {
+      piece=$0
+      sub(/^[[:space:]]+/, "", piece)
+      sub(/\\$/, "", piece)
+      # systemd：行尾反斜杠连同换行整体替换为一个空格，续行前后有无空白都一样。
+      buf=buf " " piece
+      if ($0 !~ /\\$/) {
+        if (seen) invalid=1
+        current=buf; seen=1; continuing=0; buf=""
+      }
+    }
+    /^[[:space:]]*[#;]/ { next }
+    /^[[:space:]]*\[/ {
+      in_service=($0 ~ /^[[:space:]]*\[Service\][[:space:]]*$/)
+      next
+    }
+    !in_service { next }
+    continuing { finish_continuation(); next }
+    {
+      line=$0
+      sub(/^[[:space:]]+/, "", line)
+      if (line !~ /^ExecStart[[:space:]]*=/) next
+      value=substr(line, index(line, "=")+1)
+      sub(/^[[:space:]]+/, "", value)
+      if (value == "") { current=""; seen=0; invalid=0; next }
+      buf=value
+      if (value ~ /\\$/) { sub(/\\$/, "", buf); continuing=1; next }
+      if (seen) invalid=1
+      current=value; seen=1
+    }
+    END { if (!invalid && !continuing) print current }
+  '
+}
+
+unit_directive_value() {
+  local content="$1" wanted="$2"
+  printf '%s\n' "$content" | awk -v wanted="$wanted" '
+    /^[[:space:]]*[#;]/ { next }
+    /^[[:space:]]*\[/ { in_service=($0 ~ /^[[:space:]]*\[Service\][[:space:]]*$/); next }
+    in_service && index($0, "=") {
+      line=$0; sub(/^[[:space:]]+/, "", line)
+      key=substr(line, 1, index(line, "=")-1)
+      sub(/[[:space:]]+$/, "", key)
+      if (key == wanted) {
+        value=substr(line, index(line, "=")+1)
+        sub(/^[[:space:]]+/, "", value)
+        sub(/[[:space:]]+$/, "", value)
+      }
+    }
+    END { if (value != "") print value }
+  '
+}
+
+# Go flag 遇到位置参数停止；布尔值必须和开关用等号连接。
+# 手工 unit 中的意外位置参数视为配置漂移，不据此推断校验已被有意关闭。
+verify_clients_state_from_args() {
+  local source="$1" tok name value state=off
+  shift
+  while [[ $# -gt 0 ]]; do
+    tok=$1; shift
+    case "$tok" in
+      --) break ;;
+      -?*) ;;
+      *) [[ "$source" != unit ]] || return 1; break ;;
+    esac
+    name=${tok#-}; name=${name#-}; name=${name%%=*}
+    case "$name" in
+      verify-clients|dev|version|stun|derp|acme-ip-certs|verify-client-url-fail-open|ace)
+        value=on
+        if [[ "$tok" == *=* ]]; then
+          case "${tok#*=}" in
+            1|t|T|TRUE|true|True) ;;
+            0|f|F|FALSE|false|False) value=off ;;
+            *) return 1 ;;
+          esac
+        fi
+        if [[ "$name" == verify-clients ]]; then state=$value; fi
+        ;;
+      a|c|hostname|certmode|certdir|http-port|https-port|stun-port|socket|\
+      acme-eab-kid|acme-eab-key|acme-email|home|mesh-psk-file|mesh-with|secrets-url|\
+      secrets-path-prefix|secrets-cache-dir|bootstrap-dns-names|unpublished-bootstrap-dns-names|\
+      verify-client-url|disallow-app-names|accept-connection-limit|accept-connection-burst|\
+      rate-config|tcp-keepalive-time|tcp-user-timeout|tcp-write-timeout)
+        if [[ "$tok" != *=* ]]; then
+          [[ $# -gt 0 ]] || return 1
+          shift
+        fi
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  printf '%s\n' "$state"
+}
+
+# 仅解析未引用、无替换的 ExecStart；复杂语法不能按空白切词后当作实际 argv。
+unit_args_verify_state() {
+  case "$1" in
+    *\"*|*\'*|*\\*|*\$*|*%*|*\;*|*$'\n'*) printf 'invalid\n'; return ;;
+  esac
+  local argv
+  IFS=$' \t' read -r -a argv <<< "$1"
+  case "${argv[0]:-}" in
+    ''|*'@'*|*'|'*) printf 'invalid\n'; return ;;
+  esac
+  verify_clients_state_from_args unit "${argv[@]:1}" || printf 'invalid\n'
+}
+
+unit_args_verify_clients() {
+  [[ "$(unit_args_verify_state "$1")" == on ]]
+}
+
+runtime_derper_verify_clients() {
+  local pid="" arg state
+  if command -v systemctl >/dev/null 2>&1; then
+    pid=$(systemctl show -p MainPID --value derper 2>/dev/null || true)
+  fi
+  if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    pid=$(pgrep -x derper 2>/dev/null || true)
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 2
+  fi
+  [[ -r "/proc/${pid}/cmdline" ]] || return 2
+  {
+    IFS= read -r -d '' arg && [[ -n "$arg" ]] || return 2
+    set --
+    while IFS= read -r -d '' arg; do
+      set -- "$@" "$arg"
+    done
+  } <"/proc/${pid}/cmdline" || return 2
+  state=$(verify_clients_state_from_args runtime "$@") || return 2
+  [[ "$state" == on ]]
 }
 
 check_ports_status() {
@@ -1852,80 +2032,77 @@ cert_text_san_has_ip() {
 
 check_pure_ip_from_unit() {
   PURE_IP_OK=0
-  local content="$1"
-  [[ -z "$content" ]] && PURE_IP_OK=0 && return 0
-  echo "$content" | grep -E -- '-hostname[[:space:]]+([0-9]{1,3}\.){3}[0-9]{1,3}' >/dev/null 2>&1 || return 0
-  echo "$content" | grep -qE -- '-certmode[[:space:]]+manual' || return 0
-  echo "$content" | grep -q -- '-certdir[[:space:]]' || return 0
-  echo "$content" | grep -qE -- '-http-port[[:space:]]+-1' || return 0
-  if echo "$content" | grep -qE -- '-https-port[[:space:]]+[0-9]'; then :; else
-    echo "$content" | grep -qE -- '-a[[:space:]]+:[0-9]' || return 0
+  local exec_args
+  exec_args=$(derper_exec_start_from_unit "$1")
+  [[ -n "$exec_args" ]] || return 0
+  printf '%s\n' "$exec_args" | grep -E -- '-hostname[[:space:]]+([0-9]{1,3}\.){3}[0-9]{1,3}' >/dev/null 2>&1 || return 0
+  printf '%s\n' "$exec_args" | grep -qE -- '-certmode[[:space:]]+manual' || return 0
+  printf '%s\n' "$exec_args" | grep -q -- '-certdir[[:space:]]' || return 0
+  printf '%s\n' "$exec_args" | grep -qE -- '-http-port[[:space:]]+-1' || return 0
+  if printf '%s\n' "$exec_args" | grep -qE -- '-https-port[[:space:]]+[0-9]'; then :; else
+    printf '%s\n' "$exec_args" | grep -qE -- '-a[[:space:]]+:[0-9]' || return 0
   fi
-  echo "$content" | grep -q -- '-stun' || return 0
+  printf '%s\n' "$exec_args" | grep -q -- '-stun' || return 0
   PURE_IP_OK=1
 }
 
 unit_matches_desired_config() {
-  local content="$1"
+  local content="$1" exec_args
   [[ -n "$content" && -n "${IP_ADDR}" ]] || return 1
+  exec_args=$(derper_exec_start_from_unit "$content")
+  [[ -n "$exec_args" ]] || return 1
 
-  local ip_re certdir_re config_re run_user_re
+  local ip_re certdir_re config_re
   ip_re=$(regex_escape "$IP_ADDR")
   certdir_re=$(regex_escape "${INSTALL_DIR}/certs")
   config_re=$(regex_escape "$(derper_config_path)")
-  run_user_re=$(regex_escape "$RUN_USER")
 
-  echo "$content" | grep -qE -- "-hostname[[:space:]]+${ip_re}([[:space:]]|$)" || return 1
-  echo "$content" | grep -qE -- '-certmode[[:space:]]+manual([[:space:]]|$)' || return 1
-  echo "$content" | grep -qE -- "-certdir[[:space:]]+${certdir_re}([[:space:]]|$)" || return 1
-  echo "$content" | grep -qE -- '-http-port[[:space:]]+-1([[:space:]]|$)' || return 1
-  echo "$content" | grep -qE -- "-c[[:space:]]+${config_re}([[:space:]]|$)" || return 1
+  printf '%s\n' "$exec_args" | grep -qE -- "-hostname[[:space:]]+${ip_re}([[:space:]]|$)" || return 1
+  printf '%s\n' "$exec_args" | grep -qE -- '-certmode[[:space:]]+manual([[:space:]]|$)' || return 1
+  printf '%s\n' "$exec_args" | grep -qE -- "-certdir[[:space:]]+${certdir_re}([[:space:]]|$)" || return 1
+  printf '%s\n' "$exec_args" | grep -qE -- '-http-port[[:space:]]+-1([[:space:]]|$)' || return 1
+  printf '%s\n' "$exec_args" | grep -qE -- "-c[[:space:]]+${config_re}([[:space:]]|$)" || return 1
 
-  if ! echo "$content" | grep -qE -- "(-a[[:space:]]+:${DERP_PORT}|-https-port[[:space:]]+${DERP_PORT})([[:space:]]|$)"; then
+  if ! printf '%s\n' "$exec_args" | grep -qE -- "(-a[[:space:]]+:${DERP_PORT}|-https-port[[:space:]]+${DERP_PORT})([[:space:]]|$)"; then
     return 1
   fi
 
-  echo "$content" | grep -qE -- '(^|[[:space:]])-stun([[:space:]]|$)' || return 1
-  if echo "$content" | grep -qE -- '-stun-port[[:space:]]+[0-9]'; then
-    echo "$content" | grep -qE -- "-stun-port[[:space:]]+${STUN_PORT}([[:space:]]|$)" || return 1
+  printf '%s\n' "$exec_args" | grep -qE -- '(^|[[:space:]])-stun([[:space:]]|$)' || return 1
+  if printf '%s\n' "$exec_args" | grep -qE -- '-stun-port[[:space:]]+[0-9]'; then
+    printf '%s\n' "$exec_args" | grep -qE -- "-stun-port[[:space:]]+${STUN_PORT}([[:space:]]|$)" || return 1
   elif [[ "${STUN_PORT}" != "3478" ]]; then
     return 1
   fi
 
   case "${VERIFY_CLIENTS_MODE}" in
     on)
-      echo "$content" | grep -qE -- '(^|[[:space:]])-verify-clients([[:space:]]|$)' || return 1
+      unit_args_verify_clients "$exec_args" || return 1
       if derper_supports_socket_flag; then
-        # 不仅要求存在 -socket，还必须与本机实际探测到的 socket 路径一致，
-        # 否则错误的 socket 路径会被误判为"配置一致"，verify-clients 静默失效。
         local expected_sock sock_re
         expected_sock=$(expected_tailscaled_socket)
         sock_re=$(regex_escape "$expected_sock")
-        echo "$content" | grep -qE -- "(^|[[:space:]])-socket[[:space:]]+${sock_re}([[:space:]]|$)" || return 1
+        printf '%s\n' "$exec_args" | grep -qE -- "(^|[[:space:]])-socket[[:space:]]+${sock_re}([[:space:]]|$)" || return 1
       fi
       ;;
-    off) ! echo "$content" | grep -qE -- '(^|[[:space:]])-verify-clients([[:space:]]|$)' || return 1 ;;
+    off) [[ "$(unit_args_verify_state "$exec_args")" == off ]] || return 1 ;;
   esac
 
-  echo "$content" | grep -qE "^User=${run_user_re}$" || return 1
-  # 安全级别：注释标记必须匹配；paranoid 还需核对 MemoryDenyWriteExecute，
-  # 若已主动降级则注释中应带“已禁用 MemoryDenyWriteExecute”标记。
-  case "${SECURITY_LEVEL}" in
-    paranoid)
-      if echo "$content" | grep -qF "# 安全加固（级别：paranoid；已禁用 MemoryDenyWriteExecute）"; then
-        if echo "$content" | grep -qE '^MemoryDenyWriteExecute='; then
-          return 1
-        fi
-      elif echo "$content" | grep -qF "# 安全加固（级别：paranoid）"; then
-        echo "$content" | grep -qE '^MemoryDenyWriteExecute=true$' || return 1
-      else
-        return 1
-      fi
-      ;;
-    *)
-      echo "$content" | grep -qF "# 安全加固（级别：${SECURITY_LEVEL}）" || return 1
-      ;;
-  esac
+  [[ "$(unit_directive_value "$content" User)" == "$RUN_USER" ]] || return 1
+  local hardening directive key expected degraded=0
+  if [[ "${SECURITY_LEVEL}" == paranoid ]] && printf '%s\n' "$content" | grep -qF "# 安全加固（级别：paranoid；已禁用 MemoryDenyWriteExecute）"; then
+    degraded=1
+  fi
+  hardening=$(get_security_hardening_options 2>/dev/null) || return 1
+  while IFS= read -r directive; do
+    [[ -n "$directive" ]] || continue
+    key=${directive%%=*}
+    expected=${directive#*=}
+    [[ "$degraded" -eq 0 || "$key" != MemoryDenyWriteExecute ]] || continue
+    [[ "$(unit_directive_value "$content" "$key")" == "$expected" ]] || return 1
+  done <<<"$hardening"
+  if [[ "${SECURITY_LEVEL}" == paranoid && "$degraded" -eq 1 ]]; then
+    [[ -z "$(unit_directive_value "$content" MemoryDenyWriteExecute)" ]] || return 1
+  fi
   return 0
 }
 
@@ -1964,16 +2141,31 @@ current_derper_owns_ports() {
 
 check_derper_status() {
   DERPER_BIN=0; DERPER_SERVICE_PRESENT=0; DERPER_RUNNING=0; PURE_IP_OK=0
-  DESIRED_CONFIG_OK=0; DERPER_VERIFY_CLIENTS_EFFECTIVE=0; CURRENT_DERPER_OWNS_PORTS=0
+  DESIRED_CONFIG_OK=0; DERPER_VERIFY_CLIENTS_EFFECTIVE=0; DERPER_VERIFY_CLIENTS_CONFIGURED=0
+  DERPER_VERIFY_CLIENTS_RUNTIME=unknown; CURRENT_DERPER_OWNS_PORTS=0
   if [[ -x "${BIN_PATH}" ]] || command -v derper >/dev/null 2>&1; then DERPER_BIN=1; fi
   local unit_path; unit_path=$(get_derper_unit_path)
   [[ -n "$unit_path" && -f "$unit_path" ]] && DERPER_SERVICE_PRESENT=1
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet derper 2>/dev/null; then DERPER_RUNNING=1; fi
   if [[ $DERPER_RUNNING -eq 0 ]] && pgrep -x derper >/dev/null 2>&1; then DERPER_RUNNING=1; fi
-  local content; content=$(read_derper_unit_content || true)
+  local content exec_args; content=$(read_derper_unit_content || true)
+  exec_args=$(derper_exec_start_from_unit "$content")
   check_pure_ip_from_unit "$content"
-  if echo "$content" | grep -qE -- '(^|[[:space:]])-verify-clients([[:space:]]|$)'; then
-    DERPER_VERIFY_CLIENTS_EFFECTIVE=1
+  if unit_args_verify_clients "$exec_args"; then
+    DERPER_VERIFY_CLIENTS_CONFIGURED=1
+  fi
+  if [[ "$DERPER_RUNNING" -eq 1 ]]; then
+    local runtime_rc=0
+    runtime_derper_verify_clients || runtime_rc=$?
+    case "$runtime_rc" in
+      0) DERPER_VERIFY_CLIENTS_RUNTIME=enabled; DERPER_VERIFY_CLIENTS_EFFECTIVE=1 ;;
+      1) DERPER_VERIFY_CLIENTS_RUNTIME=disabled ;;
+      *) DERPER_VERIFY_CLIENTS_RUNTIME=unknown ;;
+    esac
+  elif [[ "$DERPER_VERIFY_CLIENTS_CONFIGURED" -eq 1 ]]; then
+    DERPER_VERIFY_CLIENTS_RUNTIME=disabled
+  else
+    DERPER_VERIFY_CLIENTS_RUNTIME=disabled
   fi
   if unit_matches_desired_config "$content"; then
     DESIRED_CONFIG_OK=1
@@ -2010,8 +2202,9 @@ except Exception:
 
 # 已部署 unit 中的 User=（无 unit 或未声明时输出空）。
 derper_unit_run_user() {
-  read_derper_unit_content 2>/dev/null \
-    | awk -F= '/^[[:space:]]*User=/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' || true
+  local content
+  content=$(read_derper_unit_content 2>/dev/null || true)
+  unit_directive_value "$content" User
 }
 
 # 以指定用户身份向 LocalAPI 发起与调用者相同的状态请求。
@@ -2147,6 +2340,26 @@ cert_keypair_matches() {
   [[ -n "$cpub" && "$cpub" == "$kpub" ]]
 }
 
+cert_timestamp_epoch() {
+  local cert="$1" field="$2" raw ts
+  raw=$(openssl x509 -in "$cert" -noout "-$field" 2>/dev/null | awk -F= '{print $2}') || return 1
+  [[ -n "$raw" ]] || return 1
+  if ts=$(LC_ALL=C date -d "$raw" +%s 2>/dev/null); then
+    printf '%s\n' "$ts"
+    return 0
+  fi
+  LC_ALL=C date -j -f "%b %d %T %Y %Z" "$raw" +%s 2>/dev/null
+}
+
+cert_currently_valid() {
+  local now start end
+  now=$(date +%s) || return 2
+  start=$(cert_timestamp_epoch "$1" startdate) || return 2
+  end=$(cert_timestamp_epoch "$1" enddate) || return 2
+  [[ "$start" =~ ^[0-9]+$ && "$end" =~ ^[0-9]+$ ]] || return 2
+  (( now >= start && now < end ))
+}
+
 check_cert_status() {
   CERT_PRESENT=0; CERT_SAN_MATCH=0; CERT_EXPIRY_OK=0; CERT_NAMING_OK=0
   CERT_KEY_MATCH=1; CERT_CHECK_UNKNOWN=0
@@ -2175,9 +2388,13 @@ check_cert_status() {
       if cert_text_san_has_ip "$san_text" "$IP_ADDR"; then
         CERT_SAN_MATCH=1
       fi
-      if openssl x509 -checkend $((30*24*3600)) -in "$cert_pem" -noout >/dev/null 2>&1; then
-        CERT_EXPIRY_OK=1
-      fi
+      local validity_rc=0
+      cert_currently_valid "$cert_pem" || validity_rc=$?
+      case "$validity_rc" in
+        0) CERT_EXPIRY_OK=1 ;;
+        1) CERT_EXPIRY_OK=0 ;;
+        *) CERT_CHECK_UNKNOWN=1 ;;
+      esac
       cert_keypair_matches "$cert_pem" "$key_pem" || match_rc=$?
       if [[ "$match_rc" -eq 2 ]]; then
         CERT_CHECK_UNKNOWN=1
@@ -2190,8 +2407,16 @@ check_cert_status() {
   fi
 }
 
-# 计算证书剩余天数（失败返回空）
+# 计算证书剩余天数（整天向下取整，仅用于展示；续期判断用 cert_seconds_remaining；失败返回空）
 cert_days_remaining() {
+  local secs
+  secs=$(cert_seconds_remaining) || true
+  [[ "$secs" =~ ^-?[0-9]+$ ]] || { echo ""; return 0; }
+  echo $(( secs / 86400 ))
+}
+
+# 计算证书实际剩余秒数（失败返回空；已过期为负数）
+cert_seconds_remaining() {
   command -v openssl >/dev/null 2>&1 || { echo ""; return 0; }
   local cert_pem raw ts_now ts_end
   cert_pem=$(resolve_disk_cert_pem 2>/dev/null || true)
@@ -2207,7 +2432,7 @@ cert_days_remaining() {
     ts_end=$(LC_ALL=C date -j -f "%b %d %T %Y %Z" "$raw" +%s 2>/dev/null || echo "")
   fi
   [[ -n "$ts_end" ]] || { echo ""; return 0; }
-  echo $(( (ts_end - ts_now) / 86400 ))
+  echo $(( ts_end - ts_now ))
 }
 
 cert_not_after() {
@@ -2368,6 +2593,8 @@ precheck_go_download() {
 
 # 确保系统有足够新的 Go（>= MIN_GO_VERSION）。发行版包经常偏旧，GOTOOLCHAIN=auto 在 1.21 之前不可用。
 ensure_go() {
+  local install_dir="${DERPER_TEST_GO_INSTALL_DIR:-/usr/local/go}"
+  activate_installed_go || true
   if go_toolchain_meets_min; then
     echo "[信息] 已检测到 Go：$(GOTOOLCHAIN=local go version 2>/dev/null)"
     return 0
@@ -2438,25 +2665,25 @@ ensure_go() {
   fi
   echo "[信息] SHA256 校验通过"
   
-  if [[ -d /usr/local/go ]]; then
+  if [[ -d "$install_dir" ]]; then
     local existing_go_ver
-    existing_go_ver=$(GOTOOLCHAIN=local /usr/local/go/bin/go version 2>/dev/null | awk '{print $3}' || echo "未知")
+    existing_go_ver=$(GOTOOLCHAIN=local "${install_dir}/bin/go" version 2>/dev/null | awk '{print $3}' || echo "未知")
     echo "[警告] 将替换已有 Go 安装：$existing_go_ver → Go ${GO_VERSION}" >&2
     if [[ "${NON_INTERACTIVE}" -ne 1 ]]; then
       local _go_confirm=""
-      if ! read -r -p "  确认删除 /usr/local/go 并重新安装？(y/n): " _go_confirm; then
+      if ! read -r -p "  确认删除 ${install_dir} 并重新安装？(y/n): " _go_confirm; then
         echo "[中止] 输入已结束，请手动安装 Go 后重试。" >&2
         exit 1
       fi
       [[ "$_go_confirm" == "y" ]] || { echo "[中止] 请手动安装 Go 后重试。" >&2; exit 1; }
     fi
-    rm -rf /usr/local/go
+    rm -rf "$install_dir"
   fi
-  tar -C /usr/local -xzf "$tarball"
+  tar -C "$(dirname "$install_dir")" -xzf "$tarball"
   rm -f "$tarball"
   mkdir -p /etc/profile.d
-  echo 'export PATH=/usr/local/go/bin:$PATH' >/etc/profile.d/go.sh
-  export PATH=/usr/local/go/bin:$PATH
+  printf 'export PATH=%s/bin:$PATH\n' "$(printf '%q' "$install_dir")" >/etc/profile.d/go.sh
+  export PATH="${install_dir}/bin:$PATH"
   echo "[信息] Go 安装完成：$(GOTOOLCHAIN=local go version 2>/dev/null || echo 失败)"
 }
 
@@ -2873,6 +3100,7 @@ derper_artifact_revision() {
 
 same_derper_identity() {
   local left right commit module canon rev
+  DERPER_IDENTITY_UNVERIFIED=0
   left=$(printf '%s' "${1:-}" | tr 'A-Z' 'a-z')
   right=$(printf '%s' "${2:-}" | tr 'A-Z' 'a-z')
   left="${left#v}"
@@ -2897,13 +3125,21 @@ same_derper_identity() {
     && [[ "$DERPER_ORIGINAL_REVISION" == "$commit" || "$DERPER_SOURCE_COMMIT" == "$commit" ]]; then
     canon=$(normalize_version_tag "$DERPER_RESOLVED_MODULE_VERSION")
     module=$(normalize_version_tag "$module")
-    [[ -n "$canon" && "$canon" == "$module" ]]
+    if [[ -z "$canon" ]]; then
+      DERPER_IDENTITY_UNVERIFIED=1
+      return 1
+    fi
+    [[ "$canon" == "$module" ]]
     return
   fi
   canon=$(resolve_derper_module_version "$commit" || true)
   canon=$(normalize_version_tag "$canon")
   module=$(normalize_version_tag "$module")
-  [[ -n "$canon" && "$canon" == "$module" ]]
+  if [[ -z "$canon" ]]; then
+    DERPER_IDENTITY_UNVERIFIED=1
+    return 1
+  fi
+  [[ "$canon" == "$module" ]]
 }
 
 candidate_matches_running_daemon() {
@@ -2918,7 +3154,11 @@ candidate_matches_running_daemon() {
     return 1
   }
   if ! same_derper_identity "$daemon_rev" "$artifact_rev"; then
-    echo "[错误] 候选 derper 与 tailscaled daemon revision 不一致（daemon=${daemon_rev}，候选=${artifact_rev}）。已转人工处理，不会切换，也不会升级或降级 tailscaled。" >&2
+    if [[ "${DERPER_IDENTITY_UNVERIFIED:-0}" -eq 1 ]]; then
+      echo "[错误] 无法确认候选 derper 与 tailscaled daemon 的同源关系：revision 映射查询失败（daemon=${daemon_rev}，候选=${artifact_rev}）。已转人工处理，不会切换，也不会升级或降级 tailscaled。" >&2
+    else
+      echo "[错误] 候选 derper 与 tailscaled daemon revision 不一致（daemon=${daemon_rev}，候选=${artifact_rev}）。已转人工处理，不会切换，也不会升级或降级 tailscaled。" >&2
+    fi
     return 1
   fi
 }
@@ -3898,6 +4138,23 @@ maintenance_scheduler_state() {
   fi
 }
 
+# 用临时文件原子替换目标普通文件。目标是目录或符号链接时拒绝：
+# mv 会把临时文件移进目录并返回成功，调用方却读不到记录。替换后核对结果。
+replace_regular_file_atomic() {
+  local tmp="$1" dest="$2"
+  if [[ -d "$dest" || -L "$dest" ]]; then
+    echo "[错误] 目标不是普通文件（目录或符号链接），拒绝写入：${dest}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  mv -f "$tmp" "$dest" || { rm -f "$tmp"; return 1; }
+  if [[ ! -f "$dest" || -L "$dest" || -e "$tmp" ]]; then
+    rm -f "$tmp"
+    echo "[错误] 写入后未得到预期的普通文件：${dest}" >&2
+    return 1
+  fi
+}
+
 write_rotation_record() {
   local root rec tmp
   root=$(cert_rotation_root)
@@ -3907,7 +4164,7 @@ write_rotation_record() {
   tmp=$(mktemp "${root}/.record.XXXXXX") || return 1
   cat >"$tmp" || { rm -f "$tmp"; return 1; }
   chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$rec"
+  replace_regular_file_atomic "$tmp" "$rec"
 }
 
 write_maintenance_status() {
@@ -3949,7 +4206,7 @@ write_maintenance_status() {
     printf 'scheduler_state=%s\n' "$scheduler_state"
   } >"$tmp" || { rm -f "$tmp"; return 1; }
   chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$file"
+  replace_regular_file_atomic "$tmp" "$file"
 }
 
 write_selfsigned_pair() {
@@ -3958,7 +4215,7 @@ write_selfsigned_pair() {
   mkdir -p "$dir" || return 1
   key_tmp=$(mktemp "${dir}/.derper-key.XXXXXX") || return 1
   cert_tmp=$(mktemp "${dir}/.derper-cert.XXXXXX") || { rm -f "$key_tmp"; return 1; }
-  if openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+  if openssl req -x509 -newkey rsa:${CERT_RSA_BITS} -sha256 -nodes \
       -keyout "$key_tmp" -out "$cert_tmp" -days "${CERT_DAYS}" \
       -subj "/CN=${IP_ADDR}" -addext "subjectAltName = IP:${IP_ADDR}" >/dev/null 2>&1; then
     ok=1
@@ -3969,7 +4226,7 @@ write_selfsigned_pair() {
     cnf_tmp=$(mktemp "${dir}/.derper-cnf.XXXXXX") || { rm -f "$key_tmp" "$cert_tmp"; return 1; }
     cat >"$cnf_tmp" <<CONF
 [ req ]
-default_bits = 2048
+default_bits = ${CERT_RSA_BITS}
 distinguished_name = req_distinguished_name
 x509_extensions = v3_req
 prompt = no
@@ -3978,7 +4235,7 @@ CN = ${IP_ADDR}
 [ v3_req ]
 subjectAltName = IP:${IP_ADDR}
 CONF
-    if openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+    if openssl req -x509 -newkey rsa:${CERT_RSA_BITS} -sha256 -nodes \
       -keyout "$key_tmp" -out "$cert_tmp" -days "${CERT_DAYS}" \
       -config "$cnf_tmp" >/dev/null 2>&1; then
       ok=1
@@ -4014,10 +4271,9 @@ archive_completed_cert_transaction() {
 
 cert_contains_ip_san() {
   local cert="$1" ip="$2" text
-  text=$(openssl x509 -in "$cert" -noout -text 2>/dev/null) || return 1
-  printf '%s\n' "$text" | grep -F "IP Address:${ip}" >/dev/null && return 0
-  printf '%s\n' "$text" | grep -F "IP:${ip}" >/dev/null && return 0
-  return 1
+  text=$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null || true)
+  [[ -n "$text" ]] || text=$(openssl x509 -in "$cert" -noout -text 2>/dev/null) || return 1
+  cert_text_san_has_ip "$text" "$ip"
 }
 
 cert_public_matches_key() {
@@ -4029,7 +4285,8 @@ cert_public_matches_key() {
 
 # 候选证书至少还要有效 1 小时，避免 apply 时切换到已过期或即将过期的证书。
 candidate_validity_ok() {
-  openssl x509 -in "$1" -noout -checkend 3600 >/dev/null 2>&1 &&
+  cert_currently_valid "$1" >/dev/null 2>&1 &&
+    openssl x509 -in "$1" -noout -checkend 3600 >/dev/null 2>&1 &&
     openssl verify -CAfile "$1" "$1" >/dev/null 2>&1
 }
 
@@ -4049,6 +4306,7 @@ rotation_candidate_reusable() {
   [[ "$(read_rotation_kv cert_days 2>/dev/null || true)" == "$CERT_DAYS" ]] || return 1
   candidate_validity_ok "$cand" || return 1
   cert_contains_ip_san "$cand" "$IP_ADDR" || return 1
+  cert_public_matches_key "$cand" "$key" || return 1
   fp=$(openssl x509 -in "$cand" -outform DER | sha256_hex) || return 1
   rec=$(read_rotation_kv new_sha256 2>/dev/null || true)
   [[ "$fp" == "$rec" ]]
@@ -4069,12 +4327,46 @@ retire_unusable_candidate() {
   fi
 }
 
+materialize_live_cert_pair() {
+  local src_cert src_key dst_cert dst_key cert_tmp key_tmp
+  src_cert=$(resolve_disk_cert_pem 2>/dev/null || true)
+  src_key=$(resolve_disk_key_pem 2>/dev/null || true)
+  [[ -n "$src_cert" && -n "$src_key" && -f "$src_cert" && -f "$src_key" ]] || return 0
+  dst_cert=$(derper_manual_cert_file)
+  dst_key=$(derper_manual_key_file)
+  if [[ ! -L "$src_cert" && ! -L "$src_key" && -f "$dst_cert" && -f "$dst_key" && ! -L "$dst_cert" && ! -L "$dst_key" ]]; then
+    return 0
+  fi
+  refuse_symlink "$INSTALL_DIR" || return 1
+  refuse_symlink "${INSTALL_DIR}/certs" || return 1
+  cert_contains_ip_san "$src_cert" "$IP_ADDR" || { echo "[错误] 现有证书 SAN 与目标 IP 不一致，不能物化后继续换证。" >&2; return 1; }
+  cert_currently_valid "$src_cert" >/dev/null 2>&1 || { echo "[错误] 现有证书尚未生效或已过期，不能作为换证旧身份。" >&2; return 1; }
+  cert_public_matches_key "$src_cert" "$src_key" || { echo "[错误] 现有证书与私钥不匹配，不能物化后继续换证。" >&2; return 1; }
+  cert_tmp=$(mktemp "${INSTALL_DIR}/certs/.derper-cert.XXXXXX") || return 1
+  key_tmp=$(mktemp "${INSTALL_DIR}/certs/.derper-key.XXXXXX") || { rm -f "$cert_tmp"; return 1; }
+  if ! cp -- "$src_cert" "$cert_tmp" || ! cp -- "$src_key" "$key_tmp"; then
+    rm -f "$cert_tmp" "$key_tmp"
+    return 1
+  fi
+  chmod 600 "$cert_tmp" "$key_tmp" || { rm -f "$cert_tmp" "$key_tmp"; return 1; }
+  if ! mv -f "$cert_tmp" "$dst_cert" || ! mv -f "$key_tmp" "$dst_key"; then
+    rm -f "$cert_tmp" "$key_tmp"
+    return 1
+  fi
+  cert_public_matches_key "$dst_cert" "$dst_key" || return 1
+  repair_cert_layout || return 1
+  echo "[信息] 已将链接形式的现有证书对物化为 root 管理的普通文件；证书字节和指纹保持不变。" >&2
+}
+
 prepare_cert_rotation() {
   local live candidate_cert candidate_key root old_fp new_fp days
   [[ -n "$IP_ADDR" ]] || { echo "[错误] prepare 需要公网 IP。" >&2; return 1; }
+  # apply 会拒绝链接形式的安装根目录；prepare 必须在改写任何正式证书布局之前同样拒绝。
+  refuse_symlink "$INSTALL_DIR" || return 1
   root=$(cert_rotation_root)
   mkdir -p "${root}/candidate" || return 1
   chmod 700 "$root" "${root}/candidate" 2>/dev/null || true
+  materialize_live_cert_pair || return 1
   live=$(resolve_disk_cert_pem || true)
   old_fp=""
   if [[ -n "$live" && -f "$live" && ! -L "$live" ]]; then
@@ -4090,7 +4382,7 @@ prepare_cert_rotation() {
     new_fp=$(openssl x509 -in "$candidate_cert" -outform DER | sha256_hex) || return 1
   fi
   days=$(cert_days_remaining || true)
-  write_rotation_record <<EOF
+  write_rotation_record <<EOF || { echo "[错误] 换证事务记录写入失败，候选已保留但未报告准备成功。" >&2; return 1; }
 kind=cert-rotation
 phase=prepared
 old_sha256=${old_fp:-none}
@@ -4105,7 +4397,10 @@ etag=none
 policy_mode=manual
 lead_days=${CERT_LEAD_DAYS}
 EOF
-  print_acl_snippet_cert "$IP_ADDR" "$DERP_PORT" "$new_fp" >"$(cert_rotation_snippet_path)"
+  print_acl_snippet_cert "$IP_ADDR" "$DERP_PORT" "$new_fp" >"$(cert_rotation_snippet_path)" || {
+    echo "[错误] 换证片段写入失败，候选与事务记录已保留，未报告准备成功。" >&2
+    return 1
+  }
   echo "[信息] 已准备候选证书，正式服务未切换。片段：$(cert_rotation_snippet_path)" >&2
   echo "[信息] 旧指纹=${old_fp:-无} 新指纹=${new_fp}" >&2
 }
@@ -4370,6 +4665,40 @@ def find_root(t):
             return i, e
     return None
 
+def effective_port(f, key, default):
+    entry = f.get(key)
+    if not entry:
+        return default
+    raw = entry[1].strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return raw
+    return default if value == 0 else value
+
+def target_node(t, a, b, f, rid):
+    root = find_root(t)
+    if root is None or (rid and rid != str(region)):
+        return False
+    fields = object_fields(t, *root)
+    for key in ("derpMap", "Regions", str(region)):
+        entry = fields.get(key)
+        if not entry or entry[0] != "obj":
+            return False
+        fields = object_fields(t, entry[2], entry[3] - 1)
+    nodes = fields.get("Nodes")
+    if (not nodes or nodes[0] != "arr" or not (nodes[2] < a < b < nodes[3])
+            or ("RegionID" in fields and fields["RegionID"][1] != str(region))):
+        return False
+    # tailcfg.DERPNode：DERPPort 省略或 0 表示 443，STUNPort 省略或 0 表示 3478。
+    if effective_port(f, "DERPPort", 443) != effective_port({"DERPPort": ("raw", str(derp))}, "DERPPort", 443):
+        return False
+    if effective_port(f, "STUNPort", 3478) != effective_port({"STUNPort": ("raw", str(stun))}, "STUNPort", 3478):
+        return False
+    if "IPv4" in f and f["IPv4"][1] != host:
+        return False
+    return True
+
 matches = []
 for a, b in iter_objects(s):
     f = object_fields(s, a, b)
@@ -4395,8 +4724,8 @@ if tool_mode == "absent":
 if tool_mode == "read":
     scoped = []
     for item in host_hits:
-        rid = item[3]
-        if (not region) or rid == str(region) or rid == "":
+        a, b, f, rid = item
+        if target_node(s, a, b, f, rid):
             scoped.append(item)
     if len(scoped) == 1 and "CertName" in scoped[0][2]:
         sys.stdout.write(scoped[0][2]["CertName"][1])
@@ -4408,16 +4737,7 @@ if tool_mode == "current":
     a, b, f, rid = host_hits[0]
     if (rid and rid != str(region)) or "CertName" not in f or f["CertName"][1] != new:
         sys.exit(2)
-    # 必须位于指定 derpMap.Regions[region].Nodes 中，不能仅匹配全局同名对象。
-    fields = object_fields(s, *root)
-    for key in ("derpMap", "Regions", str(region)):
-        entry = fields.get(key)
-        if not entry or entry[0] != "obj":
-            sys.exit(2)
-        fields = object_fields(s, entry[2], entry[3] - 1)
-    nodes = fields.get("Nodes")
-    if (not nodes or nodes[0] != "arr" or not (nodes[2] < a < b < nodes[3])
-            or ("RegionID" in fields and fields["RegionID"][1] != str(region))):
+    if not target_node(s, a, b, f, rid):
         sys.exit(2)
     sys.exit(0)
 if len(host_hits) > 1:
@@ -4427,6 +4747,9 @@ if len(host_hits) == 1:
     a, b, f, rid = host_hits[0]
     if rid and rid != str(region):
         sys.stderr.write("conflict: HostName region mismatch\n")
+        sys.exit(2)
+    if not target_node(s, a, b, f, rid):
+        sys.stderr.write("conflict: target path, address, or port mismatch\n")
         sys.exit(2)
     if "CertName" not in f:
         sys.stderr.write("missing CertName\n")
@@ -4573,15 +4896,38 @@ load_policy_credentials() {
   return 0
 }
 
+policy_api_base_is_safe() {
+  local base="${TS_API_BASE:-}"
+  [[ -n "$base" && "$base" != *[[:space:]]* ]] || return 1
+  if [[ "$base" =~ ^https://[^/[:space:]]+(/[^[:space:]]*)?$ ]]; then
+    return 0
+  fi
+  [[ "$base" =~ ^http://(127\.0\.0\.1|localhost|\[::1\])(:[0-9]{1,5})?(/[^[:space:]]*)?$ ]]
+}
+
+policy_curl_auth_config() {
+  local token="${POLICY_TOKEN:-}"
+  token=${token//\\/\\\\}
+  token=${token//\"/\\\"}
+  token=${token//$'\r'/\\r}
+  token=${token//$'\n'/\\n}
+  token=${token//$'\t'/\\t}
+  printf 'header = "Authorization: Bearer %s"\n' "$token"
+}
+
 policy_http_request() {
   local method="$1" urlpath="$2" body="${3:-}" url out rc=0
+  if ! policy_api_base_is_safe; then
+    echo "[错误] 策略 API 必须使用 HTTPS；明文 HTTP 仅允许 127.0.0.1、localhost 或 [::1] 回环测试地址。" >&2
+    return 1
+  fi
   url="${TS_API_BASE}${urlpath}"
   if ! command -v curl >/dev/null 2>&1; then
     echo "[错误] 缺少 curl，无法访问策略 API。" >&2
     return 1
   fi
-  local args=(-sS -D - --max-time 20 -X "$method")
-  [[ -n "${POLICY_TOKEN:-}" ]] && args+=(-H "Authorization: Bearer ${POLICY_TOKEN}")
+  local args=(-q -sS -D - --max-time 20 -X "$method")
+  [[ "$TS_API_BASE" == http://* ]] && args+=(--noproxy '*')
   case "$urlpath" in
     */acl|*/acl/validate) args+=(-H "Accept: application/hujson") ;;
   esac
@@ -4596,39 +4942,48 @@ policy_http_request() {
     args+=(-H "Content-Type: application/x-www-form-urlencoded")
   fi
   if [[ -n "$body" ]]; then
-    out=$(curl "${args[@]}" --data-binary "$body" "$url") || rc=$?
+    out=$(printf '%s' "$body" | curl "${args[@]}" --config <(policy_curl_auth_config) --data-binary @- "$url") || rc=$?
   else
-    out=$(curl "${args[@]}" "$url") || rc=$?
+    out=$(curl "${args[@]}" --config <(policy_curl_auth_config) "$url") || rc=$?
   fi
   printf '%s' "$out"
   return "$rc"
 }
 
 _policy_http_status() {
-  local out="$1" line
-  line=$(printf '%s\n' "$out" | head -n 1 | tr -d '\r')
-  case "$line" in
-    HTTP/*)
-      printf '%s\n' "$line" | awk '{print $2}'
-      ;;
-    *)
-      printf '200\n'
-      ;;
-  esac
+  printf '%s\n' "$1" | awk '
+    /^HTTP\/[^ ]+[ ]+[0-9][0-9][0-9]/ { sub("\r", ""); status=$2; seen=1 }
+    END { if (seen) print status; else print 200 }
+  '
 }
 
 _policy_http_body() {
-  local out="$1"
-  if printf '%s\n' "$out" | grep -q $'^etag:'; then
-    printf '%s\n' "$out" | awk 'BEGIN{b=0} /^etag:/{next} /^\r?$/{b=1; next} b{print}'
-    return 0
-  fi
-  printf '%s\n' "$out" | awk 'BEGIN{b=0} /^\r?$/{b=1; next} b{print}'
+  printf '%s\n' "$1" | awk '
+    BEGIN { in_headers=0; has_http=0; body="" }
+    /^HTTP\/[^ ]+[ ]+[0-9][0-9][0-9]/ {
+      has_http=1; in_headers=1; body=""; next
+    }
+    has_http {
+      if (in_headers && /^\r?$/) { in_headers=0; next }
+      if (!in_headers) { body=body $0 ORS }
+      next
+    }
+    /^\r?$/ { legacy_body=1; next }
+    legacy_body { body=body $0 ORS; next }
+    { legacy_prefix=legacy_prefix $0 ORS }
+    END { if (!has_http && !legacy_body) body=legacy_prefix; printf "%s", body }
+  '
 }
 
 _policy_http_etag() {
-  local out="$1"
-  printf '%s\n' "$out" | awk 'tolower($1)=="etag:"{sub("\r",""); $1=""; sub(/^ /,""); print; exit}'
+  printf '%s\n' "$1" | awk '
+    /^HTTP\/[^ ]+[ ]+[0-9][0-9][0-9]/ { has_http=1; in_headers=1; etag=""; next }
+    (!has_http || in_headers) && tolower($1)=="etag:" {
+      line=$0; sub("\r", "", line); sub(/^[^:]*:[ ]*/, "", line); etag=line
+    }
+    /^\r?$/ { in_headers=0 }
+    END { print etag }
+  '
 }
 
 obtain_policy_token() {
@@ -4644,14 +4999,9 @@ obtain_policy_token() {
     *) return 1 ;;
   esac
   command -v python3 >/dev/null 2>&1 || { echo "[错误] 解析 OAuth 响应需要 python3。" >&2; return 1; }
-  parsed=$(printf '%s\n' "$out" | python3 -c '
+  parsed=$(_policy_http_body "$out" | python3 -c '
 import json, sys
-raw = sys.stdin.read()
-if "\r\n\r\n" in raw:
-    raw = raw.split("\r\n\r\n", 1)[1]
-elif "\n\n" in raw:
-    raw = raw.split("\n\n", 1)[1]
-raw = raw.strip()
+raw = sys.stdin.read().strip()
 token = ""
 scope = ""
 if raw.startswith("{"):
@@ -4880,7 +5230,7 @@ sync_policy_for_candidate() {
   fi
   patched=$(hujson_patch_certname "$acl" "$IP_ADDR" "$REGION_ID" "$new_name" "$old_name") || {
     echo "[错误] 云端目标冲突或无法生成最小补丁，已转人工协调。" >&2
-    write_rotation_record <<EOF
+    write_rotation_record <<EOF || { echo "[错误] 云端冲突且事务状态写入失败，请保留候选并人工核对。" >&2; return 1; }
 kind=cert-rotation
 phase=needs_coordination
 old_sha256=${old_fp:-none}
@@ -4895,7 +5245,7 @@ etag=none
 policy_mode=manual
 lead_days=${CERT_LEAD_DAYS}
 EOF
-    write_maintenance_status unknown needs_coordination "云端目标冲突" 1
+    write_maintenance_status unknown needs_coordination "云端目标冲突" 1 || return 1
     return 1
   }
   policy_validate_acl "$patched" || { echo "[错误] 策略 validate 失败，未提交。" >&2; return 1; }
@@ -4903,8 +5253,8 @@ EOF
   policy_put_acl "$patched" >/dev/null || rc=$?
   if [[ "${POLICY_HTTP_STATUS:-}" == 412 ]]; then
     echo "[错误] 云端 ETag 冲突，其他人可能已修改策略。待协调，未切换本地证书。" >&2
-    write_maintenance_status unknown needs_coordination "ETag冲突" 1
-    write_rotation_record <<EOF
+    write_maintenance_status unknown needs_coordination "ETag冲突" 1 || return 1
+    write_rotation_record <<EOF || { echo "[错误] ETag 冲突且事务状态写入失败，请保留候选并人工核对。" >&2; return 1; }
 kind=cert-rotation
 phase=needs_coordination
 old_sha256=${old_fp:-none}
@@ -5111,7 +5461,7 @@ apply_cert_rotation() {
     fi
     return 1
   }
-  write_rotation_record <<EOF
+  write_rotation_record <<EOF || {
 kind=cert-rotation
 phase=applied
 old_sha256=$(read_rotation_kv old_sha256)
@@ -5126,6 +5476,10 @@ etag=none
 policy_mode=$([[ "$auto" -eq 1 ]] && echo auto || echo manual)
 lead_days=${CERT_LEAD_DAYS}
 EOF
+    echo "[错误] 本地证书已切换，但 applied 完成记录写入失败；保留候选和原事务记录，请人工核对云端与本地指纹。" >&2
+    write_maintenance_status unknown needs_coordination "applied记录写入失败" 1 || true
+    return 1
+  }
   echo "[信息] 已切换本地证书。单节点 CertName 更新不是原子操作，不承诺零中断。" >&2
   echo "[信息] 未验证独立客户端是否已收到新指纹；真实 H3 另验。" >&2
 }
@@ -5138,10 +5492,21 @@ cert_rotation_is_due() {
   [[ "$days" =~ ^-?[0-9]+$ ]] || return 2
   [[ "$lead" =~ ^[0-9]+$ ]] || return 2
   [[ "$lead" -lt 1 ]] && return 2
-  if [[ "$days" -le "$lead" ]]; then
+  # 整天向下取整只用于展示；边界天（days == lead）按实际剩余秒数判断，
+  # 否则 2 天有效期的新证书（剩余约 47.99 小时，取整为 1）刚签发就会被判到期。
+  if [[ "$days" -lt "$lead" ]]; then
     return 0
   fi
-  return 1
+  if [[ "$days" -gt "$lead" ]]; then
+    return 1
+  fi
+  local secs
+  secs=$(cert_seconds_remaining || true)
+  if [[ "$secs" =~ ^-?[0-9]+$ ]]; then
+    [[ "$secs" -le $(( lead * 86400 )) ]] && return 0
+    return 1
+  fi
+  return 0
 }
 
 run_cert_maintain() {
@@ -5157,7 +5522,10 @@ run_cert_maintain() {
   case "$due_rc" in
     0) ;;
     1)
-      write_maintenance_status ready idle "未到提前维护日期" 0
+      write_maintenance_status ready idle "未到提前维护日期" 0 || {
+        echo "[错误] 维护状态写入失败，不能报告本次检查成功。" >&2
+        return 1
+      }
       return 0
       ;;
     *)
@@ -5168,7 +5536,10 @@ run_cert_maintain() {
   esac
   prepare_cert_rotation || { write_maintenance_status ready failed "prepare失败" 1; return 1; }
   if apply_cert_rotation; then
-    write_maintenance_status ready success_replaced "已按登记策略换证" 0
+    write_maintenance_status ready success_replaced "已按登记策略换证" 0 || {
+      echo "[错误] 证书已切换，但维护成功状态写入失败；请人工核对事务和维护记录。" >&2
+      return 1
+    }
     return 0
   fi
   if [[ "$(read_maintenance_kv result 2>/dev/null || true)" != needs_coordination ]]; then
@@ -5199,7 +5570,7 @@ write_maintain_target_config() {
     [[ -n "${POLICY_CREDENTIAL_FILE:-}" ]] && printf 'POLICY_CREDENTIAL_FILE=%s\n' "$POLICY_CREDENTIAL_FILE"
   } >"$tmp" || { rm -f "$tmp"; return 1; }
   chmod 600 "$tmp" || { rm -f "$tmp"; return 1; }
-  mv -f "$tmp" "$file"
+  replace_regular_file_atomic "$tmp" "$file"
 }
 
 activate_cert_maintain_timer() {
@@ -5373,7 +5744,7 @@ generate_selfsigned_cert() {
   local ok=0
   # 优先使用 -addext；若系统 openssl 太旧则降级到配置文件方式
   # 上游 derper manual 模式固定读取 <hostname>.crt / <hostname>.key
-  if openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+  if openssl req -x509 -newkey rsa:${CERT_RSA_BITS} -sha256 -nodes \
       -keyout "${key_tmp}" \
       -out "${cert_tmp}" \
       -days "${CERT_DAYS}" \
@@ -5391,7 +5762,7 @@ generate_selfsigned_cert() {
     fi
     cat >"${cnf_tmp}" <<CONF
 [ req ]
-default_bits       = 2048
+default_bits       = ${CERT_RSA_BITS}
 distinguished_name = req_distinguished_name
 req_extensions     = req_ext
 x509_extensions    = v3_req
@@ -5409,7 +5780,7 @@ subjectAltName = @alt_names
 [ alt_names ]
 IP.1 = ${IP_ADDR}
 CONF
-    if openssl req -x509 -newkey rsa:2048 -sha256 -nodes \
+    if openssl req -x509 -newkey rsa:${CERT_RSA_BITS} -sha256 -nodes \
       -keyout "${key_tmp}" \
       -out "${cert_tmp}" \
       -days "${CERT_DAYS}" \
@@ -5619,8 +5990,11 @@ live_cert_sha256_raw() {
     pem=$(_timeout_run 6 openssl s_client -connect "${host}:${DERP_PORT}" -servername "${IP_ADDR}" -showcerts </dev/null 2>/dev/null \
           | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p') || true
     if [[ -n "$pem" ]]; then
-      printf "%s\n" "$pem" | openssl x509 -outform DER 2>/dev/null | sha256_hex
-      return 0
+      local fp=""
+      if fp=$(printf "%s\n" "$pem" | openssl x509 -outform DER 2>/dev/null | sha256_hex) && [[ -n "$fp" ]]; then
+        printf '%s\n' "$fp"
+        return 0
+      fi
     fi
   done < <(tls_probe_endpoints)
   return 1
@@ -5937,7 +6311,7 @@ EOT
 }
 
 configure_service_user_and_socket() {
-  setup_service_user
+  setup_service_user || return 1
 
   local tailscale_socket_group=""
   local socket_needs_permission_fix=0
@@ -6301,13 +6675,17 @@ deploy_and_verify_derper_service() {
 
   atomic_install_file "${svc_path}" <<<"$unit_content"
 
-  systemctl daemon-reload
-
-  systemctl enable derper >/dev/null 2>&1 || true
   local was_running=0
   if systemctl is-active --quiet derper 2>/dev/null; then
     was_running=1
   fi
+  if ! systemctl daemon-reload; then
+    echo "[错误] systemctl daemon-reload 失败，开始回滚已写入的 unit。" >&2
+    rollback_failed_release "$unit_backup" "$was_running" || echo '[错误] 回退未完成，请保留恢复材料并检查日志。' >&2
+    return 1
+  fi
+
+  systemctl enable derper >/dev/null 2>&1 || true
   local service_started=0
   if [[ "$was_running" -eq 1 ]]; then
     if systemctl restart derper 2>/dev/null; then
@@ -6333,7 +6711,11 @@ deploy_and_verify_derper_service() {
         -e '/^MemoryDenyWriteExecute=/d' \
         -e 's/# 安全加固（级别：paranoid）/# 安全加固（级别：paranoid；已禁用 MemoryDenyWriteExecute）/' \
         "${svc_path}" && rm -f "${svc_path}.bak"
-      systemctl daemon-reload
+      if ! systemctl daemon-reload; then
+        echo "[错误] paranoid 降级后的 daemon-reload 失败，开始回滚。" >&2
+        rollback_failed_release "$unit_backup" "$was_running" || echo '[错误] 回退未完成，请保留恢复材料并检查日志。' >&2
+        return 1
+      fi
 
       systemctl enable derper >/dev/null 2>&1 || true
       local degraded_ok=0
@@ -6462,26 +6844,27 @@ restore_iptables_connlimit_snapshot() {
 
 apply_tls_connlimit_nft() {
   local table="${NFT_CONNLIMIT_TABLE}"
-  local rule batch
-  rule="add rule inet ${table} input tcp dport ${DERP_PORT} ct state new meter derper_tls { ip saddr ct count over ${TLS_CONNLIMIT} } counter drop comment \"derper-tls-connlimit\""
+  local rules batch
+  rules="add rule inet ${table} input tcp dport ${DERP_PORT} ct state new meter derper_tls_v4 { ip saddr ct count over ${TLS_CONNLIMIT} } counter drop comment \"derper-tls-connlimit\"
+add rule inet ${table} input tcp dport ${DERP_PORT} ct state new meter derper_tls_v6 { ip6 saddr ct count over ${TLS_CONNLIMIT} } counter drop comment \"derper-tls-connlimit\""
   if ! nft list table inet "${table}" >/dev/null 2>&1; then
     batch=$(cat <<EOF
 add table inet ${table}
 add chain inet ${table} input { type filter hook input priority 0; policy accept; }
-${rule}
+${rules}
 EOF
 )
   elif ! nft list chain inet "${table}" input >/dev/null 2>&1; then
     batch=$(cat <<EOF
 add chain inet ${table} input { type filter hook input priority 0; policy accept; }
-${rule}
+${rules}
 EOF
 )
   else
     # flush 与 add rule 放进同一次 nft -f，提交失败时内核回滚，旧规则保持原样。
     batch=$(cat <<EOF
 flush chain inet ${table} input
-${rule}
+${rules}
 EOF
 )
   fi
@@ -6694,6 +7077,8 @@ systemd_escape_arg() {
   else
     local escaped="${arg//\\/\\\\}"
     escaped="${escaped//\"/\\\"}"
+    # systemd 会展开 %n、%h 等说明符，字面百分号必须写成 %%（与 cron 的 \% 转义相互独立）。
+    escaped="${escaped//%/%%}"
     printf '"%s"' "$escaped"
   fi
 }
@@ -6702,6 +7087,10 @@ render_healthcheck_commands() {
   local prog="$1" ip="$2" metrics="$3"
   local cron_prog cron_ip cron_metrics cron_port cron_stun cron_level cron_verify non_global_arg=""
   local scheduler_config="${4:-${CONFIG_FILE:-}}" cron_config="" sys_config="" config_dir=""
+  metrics=$(canonical_output_path "$metrics") || {
+    echo "[错误] 无法解析健康检查指标输出路径：$3" >&2
+    return 1
+  }
   if [[ -n "$scheduler_config" ]]; then
     if [[ "$scheduler_config" != /* ]]; then
       if ! config_dir=$(cd "$(dirname "$scheduler_config")" 2>/dev/null && pwd -P); then
@@ -6747,6 +7136,10 @@ render_healthcheck_commands() {
     [[ -z "$scheduler_config" || "$flag" == state-file ]] || continue
     case "$flag" in state-file) val=$HEALTH_STATE_FILE ;; *) val=$EXTERNAL_PROBE ;; esac
     [[ -n "$val" ]] || continue
+    val=$(canonical_output_path "$val") || {
+      echo "[错误] 无法解析健康检查 --${flag} 路径。" >&2
+      return 1
+    }
     printf -v extra '%q' "$val"
     BASH_HEALTHCHECK_CMD+=" --$flag $extra"
     SYSTEMD_HEALTHCHECK_EXEC+=" --$flag $(systemd_escape_arg "$val")"
@@ -6789,12 +7182,12 @@ EOF
 }
 
 render_healthcheck_cron_file() {
-  local cron_path="$1" bash_cmd="$2"
+  local cron_path="$1" bash_cmd="$2" cron_cmd="${2//%/\\%}"
   cat >"$cron_path" <<EOF
 # Managed by deploy_derper_ip_selfsigned.sh. Re-run --install-healthcheck-cron to refresh.
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-*/5 * * * * root ${bash_cmd} >/dev/null 2>&1
+*/5 * * * * root ${cron_cmd} >/dev/null 2>&1
 EOF
 }
 
@@ -7097,18 +7490,40 @@ install_healthcheck_cron() {
 }
 
 remove_healthcheck_cron() {
-  if [[ -f "${HEALTHCHECK_CRON_PATH}" ]]; then
-    rm -f "${HEALTHCHECK_CRON_PATH}"
-    echo "[信息] 已删除健康检查 cron：${HEALTHCHECK_CRON_PATH}"
+  local rc=0 unit_dir="${HEALTHCHECK_UNIT_DIR:-/etc/systemd/system}"
+  if [[ -f "${HEALTHCHECK_CRON_PATH}" || -L "${HEALTHCHECK_CRON_PATH}" ]]; then
+    if rm -f "${HEALTHCHECK_CRON_PATH}" && [[ ! -e "${HEALTHCHECK_CRON_PATH}" && ! -L "${HEALTHCHECK_CRON_PATH}" ]]; then
+      echo "[信息] 已删除健康检查 cron：${HEALTHCHECK_CRON_PATH}"
+    else
+      echo "[错误] 无法删除健康检查 cron：${HEALTHCHECK_CRON_PATH}" >&2
+      rc=1
+    fi
   fi
-  local unit_dir="${HEALTHCHECK_UNIT_DIR:-/etc/systemd/system}"
   if [[ -f "${unit_dir}/derper-healthcheck.timer" || -f "${unit_dir}/derper-healthcheck.service" ]]; then
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl disable --now derper-healthcheck.timer >/dev/null 2>&1 || true
+      systemctl disable --now derper-healthcheck.timer >/dev/null 2>&1 || rc=1
     fi
-    rm -f "${unit_dir}/derper-healthcheck.timer" "${unit_dir}/derper-healthcheck.service"
-    echo "[信息] 已删除健康检查 timer：${unit_dir}/derper-healthcheck.timer"
+    if rm -f "${unit_dir}/derper-healthcheck.timer" "${unit_dir}/derper-healthcheck.service" \
+      && [[ ! -e "${unit_dir}/derper-healthcheck.timer" && ! -e "${unit_dir}/derper-healthcheck.service" ]]; then
+      echo "[信息] 已删除健康检查 timer：${unit_dir}/derper-healthcheck.timer"
+    else
+      echo "[错误] 健康检查 service/timer 文件仍有残留：${unit_dir}" >&2
+      rc=1
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload >/dev/null 2>&1 || rc=1
+    fi
   fi
+  if command -v systemctl >/dev/null 2>&1; then
+    local unit
+    for unit in derper-healthcheck.timer derper-healthcheck.service; do
+      if systemctl is-enabled --quiet "$unit" >/dev/null 2>&1 || systemctl is-active --quiet "$unit" >/dev/null 2>&1; then
+        echo "[错误] ${unit} 仍处于启用或运行状态。" >&2
+        rc=1
+      fi
+    done
+  fi
+  return "$rc"
 }
 
 purge_maintain_program() {
@@ -7184,6 +7599,9 @@ print_firewall_tips() {
   echo "[步骤] 端口放行提示（请确保云厂商安全组也已放行）："
   echo "  - 必需：${DERP_PORT}/tcp（DERP TLS），${STUN_PORT}/udp（STUN）"
   echo "  - 可选：80/tcp（仅当使用 ACME 自动签发时；本脚本为自签证书，无需）"
+  echo "  - 可选：41641/udp（tailscaled 的 WireGuard/disco 端口，不是 derper 端口；tailscaled 启动即监听，--port 可改）"
+  echo "    不放行不影响 DERP TCP 中继；本机与对端仍可能通过 NAT 穿透和出站 UDP 建立直连，实际以 tailscale status 为准；"
+  echo "    需要提高本机直连成功率时再放行。脚本不会自动放行该端口（--auto-ufw 也不包含），需在主机防火墙与云安全组自行添加。"
   
   # UFW
   if command -v ufw >/dev/null 2>&1; then
@@ -7220,7 +7638,8 @@ print_firewall_tips() {
   # 主机与云层面加固建议（公网中继的关键风险不在 DERP 协议，而在主机本身）
   echo ""
   echo "[建议] 主机加固（公网中继关键项）："
-  echo "  - 云安全组入方向只放行 ${DERP_PORT}/tcp 与 ${STUN_PORT}/udp；其余端口（尤其 22/tcp）不要对 0.0.0.0/0 开放。"
+  echo "  - 云安全组入方向默认只放行 ${DERP_PORT}/tcp 与 ${STUN_PORT}/udp；其余端口（尤其 22/tcp）不要对 0.0.0.0/0 开放。"
+  echo "    41641/udp 属可选项：只在本机需要与对端直连时放行，默认保持关闭。"
   echo "  - 管理连接使用系统 OpenSSH（sshd）经 Tailnet 传输，不启用 Tailscale SSH；保留云厂商 VNC/控制台兜底；"
   echo "    或至少限源 IP + 禁用密码登录（PasswordAuthentication no）。"
   echo "  - 出方向不要收紧：tailscaled 需要访问控制面与官方 DERP/STUN 做探测（netcheck/升级）。"
@@ -7489,7 +7908,8 @@ print_client_verify_steps() {
    - 证书文件名：derper manual 模式读取 /opt/derper/certs/<公网IP>.crt 与 .key。
    - 客户端未走你的 DERP：确认 derpMap 已保存、HostName 为公网 IP、CertName 指纹与在线证书一致。
    - 证书轮换会改变 CertName：按 prepare/apply 流程安排策略同步与切换窗口；默认不自动换证。
-   - 端口被拦截：确认云安全组/本机防火墙已放行 ${DERP_PORT}/tcp 与 ${STUN_PORT}/udp。
+   - 端口被拦截：DERP 转发要求 ${DERP_PORT}/tcp 可达；${STUN_PORT}/udp 用于 STUN 探测，受阻不等于 TCP 中继不可用。
+     41641/udp 是 tailscaled 的 WireGuard/disco 端口，默认无需放行；直连还取决于 NAT、出站 UDP 与对端环境，以 tailscale status 为准。
 =========================================================================================================
 EOF
 }
@@ -7628,6 +8048,10 @@ derive_health_layers() {
     H2_STATUS=failed
     if [[ "${TS_AUTH_UNKNOWN:-0}" == 1 ]]; then H2_STATUS=unknown
     elif [[ "${TS_RUNNING:-0}" == 1 && "${TS_LOCALAPI_OK:-0}" == 1 ]]; then H2_STATUS=healthy; fi
+  elif [[ "${VERIFY_CLIENTS_MODE}" == on && "${DERPER_RUNNING:-0}" == 1 && "${DERPER_VERIFY_CLIENTS_RUNTIME:-unknown}" == unknown ]]; then
+    H2_STATUS=unknown
+  elif [[ "${VERIFY_CLIENTS_MODE}" == on && "${DERPER_RUNNING:-0}" == 1 ]]; then
+    H2_STATUS=failed
   fi
 }
 
@@ -7687,7 +8111,28 @@ render_status_json() {
   printf '}}\n'
 }
 
+# derpMap 片段只依赖地址、端口和 Region 字段；这些输入非法时不得输出片段。
+# 与片段无关的校验（运行用户、安全级别等）不在此处阻断。
+derpmap_inputs_valid() {
+  local o1 o2 o3 o4 octet
+  decimal_in_closed_range "${REGION_ID}" 1 9007199254740991 || { echo "[错误] --region-id 必须为 1–9007199254740991 的整数，当前：${REGION_ID}；不生成 derpMap。" >&2; return 1; }
+  decimal_in_closed_range "${DERP_PORT}" 1 65535 || { echo "[错误] --derp-port 必须为 1-65535 的整数，当前：${DERP_PORT}；不生成 derpMap。" >&2; return 1; }
+  decimal_in_closed_range "${STUN_PORT}" 1 65535 || { echo "[错误] --stun-port 必须为 1-65535 的整数，当前：${STUN_PORT}；不生成 derpMap。" >&2; return 1; }
+  [[ "${IP_ADDR}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "[错误] 公网 IP 不合法：${IP_ADDR}；不生成 derpMap。" >&2; return 1; }
+  IFS='.' read -r o1 o2 o3 o4 <<< "${IP_ADDR}"
+  for octet in "$o1" "$o2" "$o3" "$o4"; do
+    (( 10#$octet <= 255 )) || { echo "[错误] 公网 IP 字段超出范围（0-255）：${IP_ADDR}；不生成 derpMap。" >&2; return 1; }
+  done
+  [[ "${REGION_CODE}" =~ ^[a-zA-Z0-9_-]+$ ]] || { echo "[错误] --region-code 不合法：${REGION_CODE}；不生成 derpMap。" >&2; return 1; }
+  [[ "${REGION_NAME}" =~ ^[a-zA-Z0-9\ _-]+$ ]] || { echo "[错误] --region-name 不合法：${REGION_NAME}；不生成 derpMap。" >&2; return 1; }
+  REGION_ID=$(_decimal_norm "${REGION_ID}")
+  DERP_PORT=$(_decimal_norm "${DERP_PORT}")
+  STUN_PORT=$(_decimal_norm "${STUN_PORT}")
+  IP_ADDR="$((10#$o1)).$((10#$o2)).$((10#$o3)).$((10#$o4))"
+}
+
 render_derpmap_json() {
+  derpmap_inputs_valid || return 1
   if [[ "$H1_STATUS" != healthy || ! "${HEALTH_LIVE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]]; then
     echo '[错误] 本地身份未验证，不能生成可信derpMap。' >&2
     # 确认故障是 1；采不到（未知或没有指纹）是 2，不能把未知报成故障。
@@ -7867,6 +8312,9 @@ health_is_ok() {
   fi
   [[ "${CERT_KEY_MATCH:-1}" -eq 1 ]] || return 1
   [[ "${CERT_CHECK_UNKNOWN:-0}" -eq 0 ]] || return 1
+  if [[ "${HEALTH_SNAPSHOT_READY:-0}" -eq 1 && "${VERIFY_CLIENTS_MODE}" == on && "${DERPER_RUNNING:-0}" -eq 1 && "${DERPER_VERIFY_CLIENTS_RUNTIME:-unknown}" != enabled ]]; then
+    return 1
+  fi
   if [[ "${DERPER_VERIFY_CLIENTS_EFFECTIVE:-0}" -eq 1 ]]; then
     [[ "${TS_AUTH_UNKNOWN:-0}" -eq 0 ]] || return 1
     [[ "${TS_RUNNING:-0}" -eq 1 ]] || return 1
@@ -7958,16 +8406,20 @@ render_health_summary_text() {
       echo "❌ 证书：证书与私钥不匹配，已阻止重启"
     fi
   fi
+  echo "ℹ️  客户端校验目标配置：${VERIFY_CLIENTS_MODE}；systemd 合并配置：$([[ "${DERPER_VERIFY_CLIENTS_CONFIGURED:-0}" -eq 1 ]] && echo enabled || echo disabled)"
+  case "${DERPER_VERIFY_CLIENTS_RUNTIME:-unknown}" in
+    enabled) echo "✅ 客户端校验运行参数：已确认启用 -verify-clients" ;;
+    disabled) echo "❌ 客户端校验运行参数：未确认启用 -verify-clients" ;;
+    *) echo "⚠️  客户端校验运行参数：无法读取实际进程参数，状态未知" ;;
+  esac
   if [[ "${DERPER_VERIFY_CLIENTS_EFFECTIVE:-0}" -eq 1 ]]; then
     if [[ "${TS_AUTH_UNKNOWN:-0}" -eq 1 ]]; then
-      echo "⚠️  客户端校验：已启用，但当前身份无法确认 tailscaled LocalAPI"
-    elif [[ "${TS_RUNNING:-0}" -eq 1 ]]; then
-      echo "✅ 客户端校验：tailscaled 正在运行"
+      echo "⚠️  LocalAPI：当前身份无法确认 derper 服务用户可用性"
+    elif [[ "${TS_LOCALAPI_OK:-0}" -eq 1 ]]; then
+      echo "✅  LocalAPI：已确认 derper 服务用户可访问"
     else
-      echo "❌ 客户端校验：已启用，但 tailscaled 未运行"
+      echo "❌ LocalAPI：derper 服务用户无法使用 tailscaled LocalAPI"
     fi
-  else
-    echo "ℹ️  客户端校验：当前 unit 未启用 -verify-clients"
   fi
 
   if [[ -n "$days_left" ]]; then
@@ -8139,18 +8591,16 @@ write_prometheus_metrics() {
 }
 
 uninstall_derper() {
-  require_root
+  require_root || return 1
   echo "[步骤] 停止并卸载 derper systemd 服务…"
-  remove_healthcheck_cron
-  # 维护 unit 删除失败不能被吞掉：继续清理其余部分，但最终必须非零且不报告“完成”。
   local uninstall_rc=0
+  remove_healthcheck_cron || uninstall_rc=1
   if ! remove_cert_maintain_units; then
     echo "[错误] 维护 service/timer 未能完全删除，自动换证调度可能仍会执行。" >&2
     uninstall_rc=1
   fi
-  remove_tls_connlimit
+  remove_tls_connlimit || uninstall_rc=1
 
-  # 在移除单元前尽力识别当前服务运行用户
   local svc_user=""
   if command -v systemctl >/dev/null 2>&1; then
     svc_user=$(systemctl cat derper 2>/dev/null | awk -F= '/^[[:space:]]*User=/{print $2}' | tail -n1 || true)
@@ -8160,42 +8610,61 @@ uninstall_derper() {
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl disable --now derper 2>/dev/null || true
+    systemctl disable --now derper >/dev/null 2>&1 || uninstall_rc=1
   fi
-  if [[ -f "${SERVICE_PATH}" ]]; then
-    rm -f "${SERVICE_PATH}"
-    systemctl daemon-reload 2>/dev/null || true
+  if [[ -f "${SERVICE_PATH}" || -L "${SERVICE_PATH}" ]]; then
+    if rm -f "${SERVICE_PATH}" && [[ ! -e "${SERVICE_PATH}" && ! -L "${SERVICE_PATH}" ]]; then
+      echo "[信息] 已卸载 service：${SERVICE_PATH}"
+    else
+      echo "[错误] 无法删除 derper unit：${SERVICE_PATH}" >&2
+      uninstall_rc=1
+    fi
   fi
-  rm -rf "${SERVICE_PATH}.certs-rollback" "${SERVICE_PATH}.certs-archive" 2>/dev/null || true
-  echo "[信息] 已卸载 service：${SERVICE_PATH}"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || uninstall_rc=1
+    if systemctl is-enabled --quiet derper >/dev/null 2>&1 || systemctl is-active --quiet derper >/dev/null 2>&1; then
+      echo "[错误] derper 仍处于启用或运行状态。" >&2
+      uninstall_rc=1
+    fi
+  fi
+  if ! rm -rf "${SERVICE_PATH}.certs-rollback" "${SERVICE_PATH}.certs-archive" \
+    || [[ -e "${SERVICE_PATH}.certs-rollback" || -e "${SERVICE_PATH}.certs-archive" ]]; then
+    echo "[错误] 证书事务或归档目录未能完全删除。" >&2
+    uninstall_rc=1
+  fi
 
   if [[ ${PURGE} -eq 1 ]]; then
     echo "[步骤] 清理安装目录：${INSTALL_DIR} …"
-    rm -rf "${INSTALL_DIR}"
-    echo "[信息] 安装目录已清理。"
+    if rm -rf "${INSTALL_DIR}" && [[ ! -e "${INSTALL_DIR}" && ! -L "${INSTALL_DIR}" ]]; then
+      echo "[信息] 安装目录已清理。"
+    else
+      echo "[错误] 安装目录未能完全删除：${INSTALL_DIR}" >&2
+      uninstall_rc=1
+    fi
   fi
 
   if [[ ${PURGE_ALL} -eq 1 ]]; then
-    purge_maintain_program || return 1
-    purge_healthcheck_program || return 1
-    if [[ -x "${BIN_PATH}" ]]; then
+    purge_maintain_program || uninstall_rc=1
+    purge_healthcheck_program || uninstall_rc=1
+    # 按存在性而非执行位判断：0644 等无执行权限的二进制同样要清理。
+    if [[ -e "${BIN_PATH}" || -L "${BIN_PATH}" ]]; then
       echo "[步骤] 删除 derper 二进制：${BIN_PATH} …"
-      rm -f "${BIN_PATH}" || true
+      rm -f "${BIN_PATH}" || uninstall_rc=1
+      [[ ! -e "${BIN_PATH}" && ! -L "${BIN_PATH}" ]] || uninstall_rc=1
     fi
     if [[ -f /etc/derper/derper.env ]]; then
       echo "[步骤] 删除 derper 环境变量文件：/etc/derper/derper.env …"
-      rm -f /etc/derper/derper.env || true
+      rm -f /etc/derper/derper.env || uninstall_rc=1
       rmdir /etc/derper 2>/dev/null || true
     fi
     if [[ -f /etc/systemd/system/tailscaled.socket.d/10-derper-localapi.conf ]]; then
       echo "[步骤] 删除 tailscaled socket 覆盖配置：/etc/systemd/system/tailscaled.socket.d/10-derper-localapi.conf …"
-      rm -f /etc/systemd/system/tailscaled.socket.d/10-derper-localapi.conf || true
+      rm -f /etc/systemd/system/tailscaled.socket.d/10-derper-localapi.conf || uninstall_rc=1
       rmdir /etc/systemd/system/tailscaled.socket.d 2>/dev/null || true
       if command -v systemctl >/dev/null 2>&1; then
-        restart_tailscaled_socket_unit || true
+        restart_tailscaled_socket_unit || uninstall_rc=1
       fi
     fi
-    # 根据已识别的服务用户给出更准确的清理提示
     if [[ -n "$svc_user" && "$svc_user" != "root" ]]; then
       echo "[提示] 检测到服务运行用户：${svc_user}。如需删除该账户，可执行："
       echo "  userdel ${svc_user}"
@@ -8205,7 +8674,7 @@ uninstall_derper() {
     echo "[提示] 防火墙/云安全组规则可能由用户手工维护，脚本不会自动删除端口放行规则。"
   fi
   if [[ "$uninstall_rc" -ne 0 ]]; then
-    echo "[错误] 卸载未完整完成：维护调度残留，请检查 derper-cert-maintain.service/timer 的文件、启用与运行状态后重试。" >&2
+    echo "[错误] 卸载未完整完成：仍有调度、规则、unit、二进制或目录残留，请检查上述错误后重试。" >&2
     return 1
   fi
   echo "完成：已卸载 derper 服务。"
@@ -8453,7 +8922,7 @@ release_tmpdir() {
 # 显式参数优先；未指定时保留已部署身份，首次非交互 root 部署才选专用用户。
 resolve_run_user() {
   local deployed_user=""
-  deployed_user=$(read_derper_unit_content | awk -F= '/^[[:space:]]*User=/ {gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); print $2; exit}' || true)
+  deployed_user=$(derper_unit_run_user)
   DEPLOYED_RUN_USER="$deployed_user"
   [[ "${RUN_USER_EXPLICIT:-0}" -eq 0 ]] || return 0
   if [[ -n "$deployed_user" ]]; then
@@ -8631,6 +9100,7 @@ main() {
     health_check_report || report_rc=$?
     # derpmap 身份未知返回 2、确认失败返回 1；不要把这两种都折成 1。
     if [[ "$report_rc" -ne 0 ]]; then exit "$report_rc"; fi
+    if [[ "$DERPMAP_ONLY" -eq 1 ]]; then exit 0; fi
     # 0 健康，1 已确认故障，2 未知。旧调用把任意非 0 视为未通过。
     exit "$(health_check_exit_code "$check_validate_failed")"
   fi
@@ -8649,7 +9119,7 @@ main() {
       if [[ "${DERPER_VERSION_PREPARE_FAILED:-0}" -eq 1 ]]; then
         check_validate_failed=1
       elif [[ "${DERPER_VERSION_RESOLUTION_STATE:-uninitialized}" != resolved ]]; then
-        if ! command -v go >/dev/null 2>&1 || ! go_toolchain_meets_min; then
+        if ! go_present_and_meets_min; then
           DERPER_VERSION_RESOLUTION_STATE=unavailable
         else
           prepare_derper_version_model || check_validate_failed=1
@@ -8683,7 +9153,7 @@ main() {
     echo "- 端口监听：TLS=${PORT_TLS_OK} STUN=${PORT_STUN_OK}"
     echo "- 纯 IP 配置判定（基于 unit）：${PURE_IP_OK}"
     echo "- 目标配置匹配（基于 unit）：${DESIRED_CONFIG_OK}"
-    echo "- 证书：存在=${CERT_PRESENT} 命名兼容=${CERT_NAMING_OK:-0} SAN匹配IP=${CERT_SAN_MATCH} 30天内不过期=${CERT_EXPIRY_OK}"
+    echo "- 证书：存在=${CERT_PRESENT} 命名兼容=${CERT_NAMING_OK:-0} SAN匹配IP=${CERT_SAN_MATCH} 当前已生效且未过期=${CERT_EXPIRY_OK}"
     local layout_ok=0
     cert_layout_is_ok && layout_ok=1
     echo "- 证书权限/兼容链接/事务完整：${layout_ok}"

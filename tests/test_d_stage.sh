@@ -166,6 +166,8 @@ test_hujson_patch_preserves_comments_and_other_nodes() {
             "Name": "900a",
             "RegionID": 900,
             "HostName": "203.0.113.10",
+            "DERPPort": 30399,
+            "STUNPort": 3478,
             "CertName": "sha256-raw:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "unknownField": true,
           },
@@ -246,9 +248,9 @@ test_policy_timeout_reads_back_before_rollback() {
         n=$((n+1))
         printf '%s\n' "$n" >"$tmp/got"
         if [[ "$n" -eq 1 ]]; then
-          printf 'etag: "v1"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$old"
+          printf 'etag: "v1"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$old"
         else
-          printf 'etag: "v2"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$new"
+          printf 'etag: "v2"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$new"
         fi
         ;;
       "POST /api/v2/tailnet/example.com/acl/validate") printf 'ok\n' ;;
@@ -279,7 +281,7 @@ test_foreign_cloud_change_stops_auto_rollback() {
   policy_http_request() {
     case "$1 $2" in
       "GET /api/v2/tailnet/example.com/acl")
-        printf 'HTTP/2 200\r\nETag: "version-17"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$old"
+        printf 'HTTP/2 200\r\nETag: "version-17"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$old"
         ;;
       "POST /api/v2/tailnet/example.com/acl/validate")
         printf 'HTTP/2 200\r\n\r\n\n'
@@ -493,7 +495,7 @@ test_policy_post_refuses_without_etag() {
   policy_http_request() {
     case "$1 $2" in
       "GET /api/v2/tailnet/example.com/acl")
-        printf 'HTTP/2 200\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$old"
+        printf 'HTTP/2 200\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$old"
         ;;
       "POST /api/v2/tailnet/example.com/acl")
         printf 'posted\n' >"$tmp/posted"
@@ -522,7 +524,7 @@ test_oauth_json_token_reaches_acl_request() {
         ;;
       *)
         printf 'token=%s\n' "${POLICY_TOKEN:-}" >>"$tmp/calls"
-        printf 'HTTP/2 200\r\nETag: "v1"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$old"
+        printf 'HTTP/2 200\r\nETag: "v1"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$old"
         ;;
     esac
   }
@@ -535,14 +537,14 @@ test_oauth_json_token_reaches_acl_request() {
 test_cloud_certname_ignores_order_and_distance() {
   command -v python3 >/dev/null 2>&1 || { echo "skip - 无 python3"; return 0; }
   local acl current pad
-  acl='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"CertName":"sha256-raw:new","HostName":"203.0.113.10","RegionID":900}]}}}}'
+  acl='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"CertName":"sha256-raw:new","HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"RegionID":900}]}}}}'
   current=$(_cloud_certname_from_acl "$acl" 203.0.113.10)
   [[ "$current" == sha256-raw:new ]] || fail "CertName 在 HostName 之前也应读到，实际：${current:-空}"
   pad=$(python3 -c 'print("x"*500)')
-  acl='{"derpMap":{"Regions":{"900":{"Nodes":[{"HostName":"203.0.113.10","RegionID":900,"Note":"'"$pad"'","CertName":"sha256-raw:far"}]}}}}'
+  acl='{"derpMap":{"Regions":{"900":{"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"RegionID":900,"Note":"'"$pad"'","CertName":"sha256-raw:far"}]}}}}'
   current=$(_cloud_certname_from_acl "$acl" 203.0.113.10)
   [[ "$current" == sha256-raw:far ]] || fail "字段间较长文本不得导致漏读，实际：${current:-空}"
-  acl='{"derpMap":{"Regions":{"1":{"Nodes":[{"HostName":"198.51.100.9","CertName":"sha256-raw:other"}]},"900":{"Nodes":[{"CertName":"sha256-raw:mine","HostName":"203.0.113.10","RegionID":900}]}}}}'
+  acl='{"derpMap":{"Regions":{"1":{"Nodes":[{"HostName":"198.51.100.9","CertName":"sha256-raw:other"}]},"900":{"Nodes":[{"CertName":"sha256-raw:mine","HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"RegionID":900}]}}}}'
   current=$(_cloud_certname_from_acl "$acl" 203.0.113.10)
   [[ "$current" == sha256-raw:mine ]] || fail "不得读到其他节点的 CertName，实际：${current:-空}"
 }
@@ -619,7 +621,7 @@ test_local_switch_failure_reverses_cloud_field() {
     case "$1 $2" in
       "GET /api/v2/tailnet/example.com/acl")
         local fp; fp=$(cat "$tmp/cloud-fp")
-        printf 'etag: "v-%s"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$fp" "$fp"
+        printf 'etag: "v-%s"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$fp" "$fp"
         ;;
       "POST /api/v2/tailnet/example.com/acl/validate") printf 'ok\n' ;;
       "POST /api/v2/tailnet/example.com/acl")
@@ -681,7 +683,7 @@ test_local_switch_failure_foreign_change_blocks_reverse() {
           2) fp="$new" ;;   # sync 读回（正向 PUT 已成功）
           *) fp="$third" ;; # 反向补偿加载：他人已改成第三方指纹
         esac
-        printf 'etag: "v-%s"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}\n' "$fp" "$fp"
+        printf 'etag: "v-%s"\n\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}\n' "$fp" "$fp"
         ;;
       "POST /api/v2/tailnet/example.com/acl/validate") printf 'ok\n' ;;
       "POST /api/v2/tailnet/example.com/acl")
@@ -1346,7 +1348,7 @@ run_bug111_recovery_scenario() {
     case "$1 $2" in
       'GET /api/v2/tailnet/example.com/acl')
         fp=$(cat "$tmp/cloud-fp")
-        printf 'HTTP/2 200\r\nETag: "v-%s"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}' "$fp" "$fp" ;;
+        printf 'HTTP/2 200\r\nETag: "v-%s"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}' "$fp" "$fp" ;;
       'POST /api/v2/tailnet/example.com/acl/validate') printf 'HTTP/2 200\r\n\r\n' ;;
       'POST /api/v2/tailnet/example.com/acl')
         n=$(cat "$tmp/puts"); printf '%s\n' "$((n+1))" >"$tmp/puts"
@@ -1576,7 +1578,7 @@ run_bug120_reverse_scenario() {
   write_maintenance_status ready recorded '已登记' 0
   case "$scenario" in
     duplicate)
-      policy_body=$(printf '{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"},{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}' "$new" "$new") ;;
+      policy_body=$(printf '{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"},{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}' "$new" "$new") ;;
     region_mismatch)
       policy_body=$(printf '{"derpMap":{"Regions":{"901":{"RegionID":901,"Nodes":[{"HostName":"203.0.113.10","RegionID":901,"CertName":"sha256-raw:%s"}]}}}}' "$new") ;;
     missing_certname)
@@ -1758,7 +1760,7 @@ test_bug116_maintain_success_state_survives_main() {
     case "$1 $2" in
       'GET /api/v2/tailnet/example.com/acl')
         fp=$(cat "$tmp/cloud-fp")
-        printf 'HTTP/2 200\r\nETag: "v-%s"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:%s"}]}}}}' "$fp" "$fp" ;;
+        printf 'HTTP/2 200\r\nETag: "v-%s"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:%s"}]}}}}' "$fp" "$fp" ;;
       'POST /api/v2/tailnet/example.com/acl/validate') printf 'HTTP/2 200\r\n\r\n' ;;
       'POST /api/v2/tailnet/example.com/acl')
         fp=$(_cloud_certname_from_acl "$3" "$IP_ADDR")
@@ -1813,7 +1815,7 @@ test_retry_already_updated_cloud() {
   new=$(read_rotation_kv new_sha256)
   policy_auth_state() { echo write_ready; }
   policy_load_acl() {
-    POLICY_ACL_BODY="{\"derpMap\":{\"Regions\":{\"900\":{\"RegionID\":900,\"Nodes\":[{\"HostName\":\"203.0.113.10\",\"CertName\":\"sha256-raw:${new}\"}]}}}}"
+    POLICY_ACL_BODY="{\"derpMap\":{\"Regions\":{\"900\":{\"RegionID\":900,\"Nodes\":[{\"HostName\":\"203.0.113.10\",\"DERPPort\":30399,\"STUNPort\":3478,\"CertName\":\"sha256-raw:${new}\"}]}}}}"
     POLICY_IF_MATCH='"v2"'
   }
   policy_put_acl() { fail '云端已经采用候选时不得再次提交'; }
@@ -1824,9 +1826,9 @@ test_retry_already_updated_cloud() {
 test_retry_cloud_identity_must_be_unambiguous() {
   setup_rotation_env
   local pin='sha256-raw:abcd' acl
-  acl='{"derpMap":{"Regions":{"901":{"RegionID":901,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:abcd"}]}}}}'
+  acl='{"derpMap":{"Regions":{"901":{"RegionID":901,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:abcd"}]}}}}'
   if _hujson_invoke current "$acl" "$IP_ADDR" "$REGION_ID" "$pin" '' >/dev/null 2>&1; then fail '其他 Region 不得视为当前候选'; fi
-  acl='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","CertName":"sha256-raw:abcd"},{"HostName":"203.0.113.10","CertName":"sha256-raw:abcd"}]}}}}'
+  acl='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:abcd"},{"HostName":"203.0.113.10","DERPPort":30399,"STUNPort":3478,"CertName":"sha256-raw:abcd"}]}}}}'
   if _hujson_invoke current "$acl" "$IP_ADDR" "$REGION_ID" "$pin" '' >/dev/null 2>&1; then fail '重复目标不得视为当前候选'; fi
 }
 
@@ -1845,7 +1847,7 @@ test_post_success_readback_failure_then_retry() {
     n=$(cat "$tmp/gets"); n=$((n + 1)); printf '%s' "$n" >"$tmp/gets"
     [[ "$n" != 2 ]] || return 1
     fp=$(cat "$tmp/cloud")
-    POLICY_ACL_BODY="{\"derpMap\":{\"Regions\":{\"900\":{\"RegionID\":900,\"Nodes\":[{\"HostName\":\"203.0.113.10\",\"CertName\":\"sha256-raw:${fp}\"}]}}}}"
+    POLICY_ACL_BODY="{\"derpMap\":{\"Regions\":{\"900\":{\"RegionID\":900,\"Nodes\":[{\"HostName\":\"203.0.113.10\",\"DERPPort\":30399,\"STUNPort\":3478,\"CertName\":\"sha256-raw:${fp}\"}]}}}}"
     POLICY_IF_MATCH='"v"'
   }
   policy_validate_acl() { :; }
@@ -1900,7 +1902,396 @@ test_main_maintain_disable_persists_and_removes_timer() {
   [[ ! -e "$SYSTEMD_UNIT_DIR/derper-cert-maintain.timer" ]] || fail 'timer 未删除'
 }
 
+test_bug166_policy_secrets_stay_out_of_curl_arguments() {
+  TS_API_BASE=https://example.invalid
+  TS_API_CLIENT_ID=fixture-id
+  TS_API_CLIENT_SECRET=fake-client-secret
+  POLICY_TOKEN=''
+  curl() {
+    local args="$*" kind=acl arg next=0
+    [[ "$args" == *oauth/token* ]] && kind=oauth
+    printf '%s\n' "$args" >"$tmp/$kind.args"
+    for arg in "$@"; do
+      if [[ "$next" -eq 1 ]]; then cat "$arg" >"$tmp/$kind.config"; next=0; fi
+      [[ "$arg" == --config ]] && next=1
+    done
+    cat >"$tmp/$kind.stdin"
+    if [[ "$kind" == oauth ]]; then
+      printf 'HTTP/2 200\r\n\r\n{"access_token":"fake-access-token","scope":"policy_file"}\n'
+    else
+      printf 'HTTP/2 200\r\n\r\n{}\n'
+    fi
+  }
+  obtain_policy_token >/dev/null || fail 'OAuth 替身应成功'
+  policy_http_request POST /api/v2/tailnet/example.com/acl/validate '{"policy":"secret-policy-body"}' >/dev/null || fail '策略替身应成功'
+  [[ "$POLICY_TOKEN" == fake-access-token ]] || fail 'OAuth token 未解析'
+  grep -q 'fake-client-secret' "$tmp/oauth.stdin" || fail 'OAuth secret 应通过标准输入发送'
+  grep -q 'secret-policy-body' "$tmp/acl.stdin" || fail '策略正文应通过标准输入发送'
+  grep -q 'Authorization: Bearer fake-access-token' "$tmp/acl.config" || fail 'Bearer 应通过配置描述符发送'
+  if grep -Eq 'fake-client-secret|fake-access-token|secret-policy-body|Authorization:|Bearer' "$tmp/oauth.args" "$tmp/acl.args"; then
+    fail '敏感值不得出现在 curl 进程参数'
+  fi
+  [[ "$(awk '{print $1}' "$tmp/acl.args")" == -q ]] || fail 'curl 必须以 -q 禁用默认配置'
+  grep -q -- '--data-binary @-' "$tmp/acl.args" || fail '请求正文必须使用标准输入'
+}
+
+test_bug167_policy_api_requires_https_except_loopback() {
+  TS_TAILNET=example.com
+  POLICY_TOKEN=fake-token
+  TS_API_BASE=http://example.invalid
+  curl() { touch "$tmp/curl-called"; return 1; }
+  if policy_http_request GET /api/v2/tailnet/example.com/acl >/dev/null 2>&1; then fail '非回环明文 HTTP 必须拒绝'; fi
+  [[ ! -e "$tmp/curl-called" ]] || fail '不安全地址不得调用 curl'
+  TS_API_BASE=https://example.invalid
+  curl() { printf '%s\n' "$*" >"$tmp/https.args"; printf 'HTTP/2 200\r\n\r\n{}\n'; }
+  policy_http_request GET /api/v2/tailnet/example.com/acl >/dev/null || fail 'HTTPS 应允许'
+  TS_API_BASE=http://127.0.0.1:8080
+  curl() { printf '%s\n' "$*" >"$tmp/loopback.args"; printf 'HTTP/2 200\r\n\r\n{}\n'; }
+  policy_http_request GET /api/v2/tailnet/example.com/acl >/dev/null || fail '回环 HTTP fixture 应允许'
+  grep -q -- "--noproxy \*" "$tmp/loopback.args" || fail '回环 HTTP 不得经代理转发'
+  TS_API_BASE=http://203.0.113.10
+  if policy_api_base_is_safe; then fail '其他明文地址仍应拒绝'; fi
+}
+
+test_bug173_final_http_status_controls_policy_result() {
+  TS_API_BASE=https://example.invalid
+  TS_TAILNET=example.com
+  POLICY_TOKEN=fake-token
+  curl() {
+    printf '%s\n' "$*" >"$tmp/proxy.args"
+    printf 'HTTP/1.1 200 Connection Established\r\n\r\nHTTP/2 403\r\nContent-Type: application/json\r\n\r\n{"message":"denied"}\n'
+  }
+  if policy_validate_acl '{}' >/dev/null 2>&1; then fail 'CONNECT 200 不得掩盖最终 403'; fi
+  [[ "$POLICY_HTTP_STATUS" == 403 ]] || fail "应保存最终状态 403，实际 $POLICY_HTTP_STATUS"
+  if grep -q -- '--suppress-connect-headers' "$tmp/proxy.args"; then fail '不得依赖 RHEL 8 旧 curl 不支持的选项'; fi
+  curl() { printf 'HTTP/1.1 100 Continue\r\n\r\nHTTP/2 200\r\nETag: "final"\r\n\r\n{"derpMap":{}}\n'; }
+  policy_get_acl >/dev/null || fail '1xx 后的最终 200 应成功'
+  [[ "$POLICY_HTTP_STATUS" == 200 && "$POLICY_IF_MATCH" == '"final"' ]] || fail '应读取最终响应及 ETag'
+}
+
+test_bug172_cloud_rotation_requires_exact_endpoint() {
+  command -v python3 >/dev/null 2>&1 || { echo 'skip - 无 python3'; return 0; }
+  DERP_PORT=30399 STUN_PORT=3478
+  local old=sha256-raw:old new=sha256-raw:new acl
+  acl='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"RegionID":900,"HostName":"203.0.113.10","IPv4":"203.0.113.10","DERPPort":443,"STUNPort":3478,"CertName":"sha256-raw:old"}]}}}}'
+  if hujson_patch_certname "$acl" 203.0.113.10 900 "$new" "$old" >/dev/null 2>&1; then fail 'DERPPort 不匹配不得补丁'; fi
+  if _hujson_invoke current "$acl" 203.0.113.10 900 "$new" '' >/dev/null 2>&1; then fail '错误端口的读回不得确认成功'; fi
+  acl="${acl/\"DERPPort\":443/\"DERPPort\":30399}"
+  hujson_patch_certname "$acl" 203.0.113.10 900 "$new" "$old" >/dev/null || fail '完全匹配的节点应允许补丁'
+  if hujson_patch_certname "${acl/\"IPv4\":\"203.0.113.10\"/\"IPv4\":\"203.0.113.11\"}" 203.0.113.10 900 "$new" "$old" >/dev/null 2>&1; then fail 'IPv4 地址冲突必须拒绝'; fi
+  if hujson_patch_certname "${acl/\"DERPPort\":30399,/}" 203.0.113.10 900 "$new" "$old" >/dev/null 2>&1; then fail '缺少 DERPPort 必须拒绝'; fi
+}
+
+test_bug168_short_certificate_is_healthy_and_not_immediately_due() {
+  setup_rotation_env
+  make_cert_pair "$INSTALL_DIR/certs/$IP_ADDR" "$IP_ADDR" 7
+  check_cert_status
+  [[ "$CERT_EXPIRY_OK" -eq 1 && "$CERT_CHECK_UNKNOWN" -eq 0 ]] || fail '7 天有效证书应通过当前有效性检查'
+  CERT_DAYS=7 CERT_LEAD_DAYS=30 CERT_LEAD_DAYS_EXPLICIT=0
+  parse_args check --cert-days 7 --ip "$IP_ADDR" --allow-non-global-ip
+  validate_arg_combos >/dev/null || fail '短期证书参数应合法'
+  [[ "$CERT_LEAD_DAYS" == 1 ]] || fail "7 天证书默认应提前 1 天，实际 $CERT_LEAD_DAYS"
+  if cert_rotation_is_due; then fail '新签发 7 天证书不得立即进入维护'; fi
+}
+
+test_bug169_future_live_certificate_is_unhealthy() {
+  setup_rotation_env
+  make_expired_cert_pair "$INSTALL_DIR/certs/$IP_ADDR" "$IP_ADDR" 20400101000000Z 20410101000000Z || fail '无法生成未来证书'
+  check_cert_status
+  [[ "$CERT_EXPIRY_OK" -eq 0 && "$CERT_CHECK_UNKNOWN" -eq 0 ]] || fail '尚未生效的正式证书必须明确不健康'
+}
+
+test_bug170_candidate_reuse_requires_exact_san_and_key() {
+  setup_rotation_env
+  prepare_cert_rotation >/dev/null || fail '首次 prepare 应成功'
+  make_cert_pair "$tmp/wrong" 203.0.113.1 365
+  cp "$tmp/wrong.crt" "$(cert_rotation_candidate_cert)"
+  cp "$tmp/wrong.key" "$(cert_rotation_candidate_key)"
+  local wrong_fp first_fp second_fp
+  wrong_fp=$(cert_fp "$tmp/wrong.crt")
+  sed "s/^new_sha256=.*/new_sha256=$wrong_fp/" "$(cert_rotation_record_path)" >"$tmp/record"
+  cat "$tmp/record" >"$(cert_rotation_record_path)"
+  if rotation_candidate_reusable; then fail 'SAN 子串匹配不得复用候选'; fi
+  prepare_cert_rotation >/dev/null || fail 'SAN 错配后应重新 prepare'
+  cert_contains_ip_san "$(cert_rotation_candidate_cert)" "$IP_ADDR" || fail '新候选 SAN 应精确匹配'
+  cert_public_matches_key "$(cert_rotation_candidate_cert)" "$(cert_rotation_candidate_key)" || fail '新候选密钥对应匹配'
+  first_fp=$(cert_fp "$(cert_rotation_candidate_cert)")
+  make_cert_pair "$tmp/other" "$IP_ADDR" 365
+  cp "$tmp/other.key" "$(cert_rotation_candidate_key)"
+  if rotation_candidate_reusable; then fail '错配私钥不得复用候选'; fi
+  prepare_cert_rotation >/dev/null || fail '私钥错配后应重新 prepare'
+  second_fp=$(cert_fp "$(cert_rotation_candidate_cert)")
+  [[ "$second_fp" != "$first_fp" ]] || fail '私钥错配的候选必须重签'
+  cert_public_matches_key "$(cert_rotation_candidate_cert)" "$(cert_rotation_candidate_key)" || fail '重签后证书与私钥应匹配'
+}
+
+test_bug171_rotation_record_and_status_failures_propagate() {
+  (
+    setup_rotation_env
+    write_rotation_record() { return 1; }
+    if prepare_cert_rotation >/dev/null 2>&1; then fail '记录写失败时 prepare 不得成功'; fi
+  ) || return 1
+  (
+    setup_rotation_env
+    print_acl_snippet_cert() { return 1; }
+    if prepare_cert_rotation >/dev/null 2>&1; then fail '片段写失败时 prepare 不得成功'; fi
+  ) || return 1
+  (
+    setup_rotation_env
+    ACCEPT_CERT_ROTATION=1
+    prepare_cert_rotation >/dev/null || fail 'prepare 应成功'
+    write_rotation_record() { return 1; }
+    if apply_cert_rotation >/dev/null 2>&1; then fail 'applied 记录写失败时 apply 不得成功'; fi
+    [[ "$(read_maintenance_kv result)" == needs_coordination ]] || fail '完成记录失败应保留待协调状态'
+  ) || return 1
+  (
+    setup_rotation_env
+    write_maintenance_status ready recorded '已登记' 0
+    cert_rotation_is_due() { return 1; }
+    write_maintenance_status() { return 1; }
+    if run_cert_maintain >/dev/null 2>&1; then fail '维护状态写失败不得报告检查成功'; fi
+  ) || return 1
+}
+
+test_new_certificates_use_rsa3072_for_issue_and_rotation() {
+  setup_rotation_env
+  ACCEPT_CERT_ROTATION=1
+  generate_selfsigned_cert >/dev/null || fail '首次/重签路径应成功'
+  openssl x509 -in "$(derper_manual_cert_file)" -noout -text | grep -q 'Public-Key: (3072 bit)' || fail '正式新签发证书必须为 RSA-3072'
+  prepare_cert_rotation >/dev/null || fail '轮换 prepare 应成功'
+  openssl x509 -in "$(cert_rotation_candidate_cert)" -noout -text | grep -q 'Public-Key: (3072 bit)' || fail '轮换候选必须为 RSA-3072'
+}
+
+test_bug186_symlinked_live_pair_is_materialized_and_rotation_converges() {
+  setup_rotation_env
+  ACCEPT_CERT_ROTATION=1
+  local old new
+  old=$(cert_fp "$INSTALL_DIR/certs/$IP_ADDR.crt")
+  mv "$INSTALL_DIR/certs/$IP_ADDR.crt" "$tmp/external.crt"
+  mv "$INSTALL_DIR/certs/$IP_ADDR.key" "$tmp/external.key"
+  ln -s "$tmp/external.crt" "$INSTALL_DIR/certs/$IP_ADDR.crt"
+  ln -s "$tmp/external.key" "$INSTALL_DIR/certs/$IP_ADDR.key"
+  prepare_cert_rotation >/dev/null || fail '链接形式的正式证书对必须能 prepare'
+  [[ "$(read_rotation_kv old_sha256)" == "$old" ]] || fail '必须记录真实旧指纹而非 none'
+  [[ ! -L "$INSTALL_DIR/certs/$IP_ADDR.crt" && ! -L "$INSTALL_DIR/certs/$IP_ADDR.key" ]] || fail '正式证书对必须物化为普通文件'
+  [[ "$(cert_fp "$tmp/external.crt")" == "$old" ]] || fail '物化不得改变原证书字节或指纹'
+  assert_prepared_identity || fail '物化后身份检查必须通过'
+  prepare_cert_rotation >/dev/null || fail '重复 prepare 不得陷入死循环'
+  assert_prepared_identity || fail '重复 prepare 后身份仍应一致'
+  apply_cert_rotation >/dev/null || fail '物化后 apply 应可完成'
+  new=$(cert_fp "$INSTALL_DIR/certs/$IP_ADDR.crt")
+  [[ "$new" == "$(read_rotation_kv new_sha256)" && "$new" != "$old" ]] || fail 'apply 必须切换到本轮候选'
+}
+
+# BUG-172 重开：策略省略或写 0 的 STUNPort/DERPPort 表示上游默认值（3478/443），必须按默认值与本地比较。
+test_bug172_reopen_policy_default_stun_port_is_normalized() {
+  command -v python3 >/dev/null 2>&1 || { echo 'skip - 无 python3'; return 0; }
+  local fixture extra rc
+  DERP_PORT=30399
+  for extra in ',"STUNPort":40000' ',"STUNPort":3478' ',"STUNPort":0' ''; do
+    fixture='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","RegionID":900,"DERPPort":30399,"CertName":"sha256-raw:old"'$extra'}]}}}}'
+    # 本地 40000：只有显式 40000 才匹配；省略/0/3478 都是策略默认 3478，必须拒绝且零输出。
+    STUN_PORT=40000
+    rc=0; hujson_patch_certname "$fixture" 203.0.113.10 900 sha256-raw:new sha256-raw:old >"$tmp/patched" 2>/dev/null || rc=$?
+    if [[ "$extra" == ',"STUNPort":40000' ]]; then
+      [[ "$rc" -eq 0 ]] || fail "本地 40000 与策略显式 40000 应匹配（extra=$extra）"
+    else
+      [[ "$rc" -ne 0 && ! -s "$tmp/patched" ]] || fail "本地 40000 与策略默认 3478 不一致必须拒绝且零输出（extra=[$extra] rc=$rc）"
+    fi
+    # 本地 3478：省略、0、显式 3478 都等价；显式 40000 不匹配。
+    STUN_PORT=3478
+    rc=0; hujson_patch_certname "$fixture" 203.0.113.10 900 sha256-raw:new sha256-raw:old >"$tmp/patched" 2>/dev/null || rc=$?
+    if [[ "$extra" == ',"STUNPort":40000' ]]; then
+      [[ "$rc" -ne 0 ]] || fail '本地 3478 与策略显式 40000 必须拒绝'
+    else
+      [[ "$rc" -eq 0 ]] || fail "本地 3478 与策略 3478/0/省略应匹配（extra=[$extra]）"
+    fi
+  done
+  # 读回确认同样按默认值：本地 40000、策略省略 STUNPort 时不得确认云端已更新。
+  STUN_PORT=40000
+  fixture='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","RegionID":900,"DERPPort":30399,"CertName":"sha256-raw:new"}]}}}}'
+  if _hujson_invoke current "$fixture" 203.0.113.10 900 sha256-raw:new '' >/dev/null 2>&1; then fail '读回确认不得忽略默认 STUN 端口差异'; fi
+  # DERPPort 省略等价 443。
+  DERP_PORT=443 STUN_PORT=3478
+  fixture='{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","RegionID":900,"CertName":"sha256-raw:old"}]}}}}'
+  hujson_patch_certname "$fixture" 203.0.113.10 900 sha256-raw:new sha256-raw:old >/dev/null || fail 'DERPPort 省略应按 443 匹配本地 443'
+  DERP_PORT=30399
+  if hujson_patch_certname "$fixture" 203.0.113.10 900 sha256-raw:new sha256-raw:old >/dev/null 2>&1; then fail 'DERPPort 省略（443）不得匹配本地 30399'; fi
+}
+
+test_bug172_reopen_apply_with_stun_mismatch_writes_nothing() {
+  command -v python3 >/dev/null 2>&1 || { echo 'skip - 无 python3'; return 0; }
+  setup_rotation_env
+  ACCEPT_CERT_ROTATION=1
+  ENABLE_AUTO_MAINTAIN=1
+  STUN_PORT=40000
+  POLICY_CREDENTIAL_FILE="$tmp/creds.env"
+  printf 'TS_TAILNET=example.com\nTS_API_CLIENT_ID=id\nTS_API_CLIENT_SECRET=sec\nPOLICY_SOURCE=api\n' >"$POLICY_CREDENTIAL_FILE"
+  local old rc=0
+  old=$(cert_fp "$INSTALL_DIR/certs/$IP_ADDR.crt")
+  prepare_cert_rotation >/dev/null || fail 'prepare 应成功'
+  policy_auth_state() { printf 'write_ready\n'; }
+  printf '0\n' >"$tmp/posts"
+  policy_http_request() {
+    case "$1 $2" in
+      "GET /api/v2/tailnet/example.com/acl")
+        printf 'HTTP/2 200\r\nETag: "v1"\r\n\r\n{"derpMap":{"Regions":{"900":{"RegionID":900,"Nodes":[{"HostName":"203.0.113.10","DERPPort":30399,"CertName":"sha256-raw:%s"}]}}}}\n' "$old" ;;
+      "POST /api/v2/tailnet/example.com/acl/validate") printf 'HTTP/2 200\r\n\r\n\n' ;;
+      "POST /api/v2/tailnet/example.com/acl") printf '%s\n' "$(( $(cat "$tmp/posts") + 1 ))" >"$tmp/posts"; printf 'HTTP/2 200\r\nETag: "v2"\r\n\r\n{}\n' ;;
+      *) return 1 ;;
+    esac
+  }
+  apply_cert_rotation >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -ne 0 ]] || fail '本地 STUN 40000 与策略默认 3478 不一致时 apply 必须失败'
+  [[ "$(cat "$tmp/posts")" == 0 ]] || fail '端口不一致时不得向云端写入任何指纹'
+  [[ "$(cert_fp "$INSTALL_DIR/certs/$IP_ADDR.crt")" == "$old" ]] || fail '端口不一致时本地正式证书不得切换'
+}
+
+# BUG-168 重开：整天取整只用于展示，到期判断按实际剩余秒数。
+test_bug168_reopen_due_uses_actual_seconds() {
+  setup_rotation_env
+  local days
+  for days in 2 7 365; do
+    make_cert_pair "$INSTALL_DIR/certs/$IP_ADDR" "$IP_ADDR" "$days"
+    CERT_DAYS=$days CERT_LEAD_DAYS_EXPLICIT=0 ENABLE_AUTO_MAINTAIN=0
+    validate_arg_combos >/dev/null 2>&1 || fail "${days} 天证书的默认提前天数应合法"
+    [[ "$CERT_LEAD_DAYS" == "$(( (days + 9) / 10 > 30 ? 30 : (days + 9) / 10 ))" ]] || fail "${days} 天证书默认提前天数异常：$CERT_LEAD_DAYS"
+    if cert_rotation_is_due; then fail "刚签发的 ${days} 天证书（默认提前 ${CERT_LEAD_DAYS} 天）不得立即到期"; fi
+  done
+  # 边界：提前 1 天，剩余 25 小时未到，剩余 23 小时已到。
+  CERT_LEAD_DAYS=1
+  cert_seconds_remaining() { echo $((25 * 3600)); }
+  cert_days_remaining() { echo 1; }
+  if cert_rotation_is_due; then fail '剩余 25 小时、提前 1 天不应到期'; fi
+  cert_seconds_remaining() { echo $((23 * 3600)); }
+  cert_days_remaining() { echo 0; }
+  cert_rotation_is_due || fail '剩余 23 小时、提前 1 天应到期'
+  cert_seconds_remaining() { echo 86400; }
+  cert_days_remaining() { echo 1; }
+  cert_rotation_is_due || fail '恰好剩余 1 天应到期'
+  cert_seconds_remaining() { echo -5; }
+  cert_days_remaining() { echo 0; }
+  cert_rotation_is_due || fail '已过期必须到期'
+}
+
+# BUG-168 重开：1 天证书的默认提前天数与有效期相等，必然立即到期，自动维护必须在启用时明确拒绝。
+test_bug168_reopen_one_day_certificate_policy() {
+  CERT_DAYS=1 CERT_LEAD_DAYS=30 CERT_LEAD_DAYS_EXPLICIT=0 ENABLE_AUTO_MAINTAIN=0
+  validate_arg_combos >/dev/null 2>&1 || fail '1 天证书本身可签发（不启用自动维护）'
+  [[ "$CERT_LEAD_DAYS" == 1 ]] || fail "1 天证书默认提前 1 天，实际 $CERT_LEAD_DAYS"
+  CERT_DAYS=1 CERT_LEAD_DAYS=30 CERT_LEAD_DAYS_EXPLICIT=0 ENABLE_AUTO_MAINTAIN=1
+  if validate_arg_combos >"$tmp/out" 2>&1; then fail '1 天证书启用自动维护会每次运行都换证，必须拒绝'; fi
+  grep -q '至少 2 天' "$tmp/out" || fail '应说明自动维护至少需要 2 天有效期'
+  CERT_DAYS=2 CERT_LEAD_DAYS=30 CERT_LEAD_DAYS_EXPLICIT=0 ENABLE_AUTO_MAINTAIN=1
+  validate_arg_combos >/dev/null 2>&1 || fail '2 天证书可启用自动维护'
+}
+
+test_bug193_saved_timer_rejects_invalid_renewal_window() {
+  setup_rotation_env
+  CERT_DAYS=1 CERT_LEAD_DAYS=1 ALLOW_NON_GLOBAL_IP=1
+  make_cert_pair "$INSTALL_DIR/certs/$IP_ADDR" "$IP_ADDR" 1
+  prepare_cert_rotation >/dev/null 2>&1 || fail '1 天证书仍应允许手动生成候选'
+  write_maintenance_status ready recorded fixture 0 "" enabled ready || fail '无法保存旧的启用意图'
+  local config="$tmp/target.conf" live candidate attempt rc
+  write_maintain_target_config "$config" || fail '无法保存旧的定时配置'
+  live=$(cert_fp "$INSTALL_DIR/certs/$IP_ADDR.crt")
+  candidate=$(cert_fp "$(cert_rotation_candidate_cert)")
+
+  check_os_environment() { :; }
+  require_root() { :; }
+  ordinary_change_allowed() { :; }
+  acquire_deploy_lock() { :; }
+  recover_cert_update() { echo recover >>"$tmp/calls"; }
+  policy_auth_state() { echo policy >>"$tmp/calls"; echo write_ready; }
+  cert_rotation_is_due() { return 0; }
+  prepare_cert_rotation() { echo prepare >>"$tmp/calls"; }
+  apply_cert_rotation() { echo apply >>"$tmp/calls"; }
+  for attempt in 1 2; do
+    rc=0
+    (main maintain --config "$config") >"$tmp/out" 2>&1 || rc=$?
+    [[ "$rc" -ne 0 ]] || fail "第 ${attempt} 次旧定时任务必须退出失败"
+    grep -q '至少 2 天' "$tmp/out" || fail "应说明维护窗口为何无效：$(cat "$tmp/out")"
+  done
+  [[ ! -e "$tmp/calls" ]] || fail '无效维护不得进入证书恢复、候选生成或策略操作'
+  [[ "$(cert_fp "$INSTALL_DIR/certs/$IP_ADDR.crt")" == "$live" ]] || fail '正式证书必须保持不变'
+  [[ "$(cert_fp "$(cert_rotation_candidate_cert)")" == "$candidate" ]] || fail '既有候选证书必须保持不变'
+  [[ "$(read_maintenance_kv intent)" == enabled ]] || fail '拒绝运行不得改写用户启用意图'
+
+  SYSTEMD_UNIT_DIR="$tmp/systemd"
+  stub_timer_systemctl
+  (main maintain --config "$config" --disable-auto-maintain) >"$tmp/out" 2>&1 ||
+    fail "旧配置仍应允许显式停用：$(cat "$tmp/out")"
+  [[ "$(read_maintenance_kv intent)" == disabled ]] || fail '停用应持久化'
+}
+
+# BUG-171 重开：记录/状态路径为目录或链接时必须返回非零，且不得把临时文件移进目录。
+test_bug171_reopen_directory_targets_fail_closed() {
+  setup_rotation_env
+  local rc
+  mkdir -p "$(cert_rotation_root)" "$(dirname "$(maintenance_status_path)")"
+  mkdir -p "$(cert_rotation_record_path)"
+  rc=0; prepare_cert_rotation >"$tmp/out" 2>&1 || rc=$?
+  [[ "$rc" -ne 0 ]] || fail '换证记录路径是目录时 prepare 不得成功'
+  [[ -z "$(ls -A "$(cert_rotation_record_path)")" ]] || fail '临时文件不得被移入记录目录'
+  rmdir "$(cert_rotation_record_path)"
+  ln -s "$tmp/elsewhere" "$(cert_rotation_record_path)"
+  rc=0; prepare_cert_rotation >"$tmp/out" 2>&1 || rc=$?
+  [[ "$rc" -ne 0 && ! -e "$tmp/elsewhere" ]] || fail '记录路径是符号链接时必须拒绝且不写目标'
+  rm -f "$(cert_rotation_record_path)"
+
+  mkdir -p "$(maintenance_status_path)"
+  rc=0; write_maintenance_status ready idle x 0 >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -ne 0 ]] || fail '状态路径是目录时写状态必须失败'
+  [[ -z "$(ls -A "$(maintenance_status_path)")" ]] || fail '状态临时文件不得被移入目录'
+  evaluate_auto_maintain_readiness() { echo ready; }
+  cert_rotation_is_due() { return 1; }
+  rc=0; run_cert_maintain >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -ne 0 ]] || fail '状态路径是目录时空闲维护不得报告成功'
+  rmdir "$(maintenance_status_path)"
+  write_maintenance_status ready idle x 0 || fail '恢复为普通路径后应能写入'
+  [[ -f "$(maintenance_status_path)" && ! -L "$(maintenance_status_path)" ]] || fail '写入后应为普通文件'
+  write_maintenance_status ready idle y 0 || fail '覆盖已有普通文件应成功'
+  [[ "$(read_maintenance_kv reason)" == y ]] || fail '覆盖后应读到新内容'
+}
+
+# BUG-189 重开：安装根目录是链接时，prepare 在改写任何正式证书布局之前就拒绝。
+test_bug189_install_root_symlink_is_refused_before_materialize() {
+  setup_rotation_env
+  local actual="$tmp/actual" link="$tmp/link"
+  mkdir -p "$actual/certs"
+  ln -s "$actual" "$link"
+  INSTALL_DIR="$link"
+  make_cert_pair "$tmp/old" "$IP_ADDR" 365
+  ln -s "$tmp/old.crt" "$(derper_manual_cert_file)"
+  ln -s "$tmp/old.key" "$(derper_manual_key_file)"
+  local before_crt rc=0
+  before_crt=$(cert_fp "$tmp/old.crt")
+  prepare_cert_rotation >"$tmp/out" 2>&1 || rc=$?
+  [[ "$rc" -ne 0 ]] || fail '安装根目录是符号链接时 prepare 必须拒绝'
+  [[ -L "$(derper_manual_cert_file)" && -L "$(derper_manual_key_file)" ]] || fail '拒绝前不得把正式证书链接改写成普通文件'
+  [[ "$(cert_fp "$tmp/old.crt")" == "$before_crt" && -f "$tmp/old.key" ]] || fail '原证书与私钥不得改变'
+  [[ ! -e "$(cert_rotation_record_path)" ]] || fail '拒绝时不得留下事务记录'
+  grep -q '符号链接' "$tmp/out" || fail '应明确报告符号链接'
+}
+
 selected=(
+  test_bug186_symlinked_live_pair_is_materialized_and_rotation_converges
+  test_bug166_policy_secrets_stay_out_of_curl_arguments
+  test_bug167_policy_api_requires_https_except_loopback
+  test_bug173_final_http_status_controls_policy_result
+  test_bug172_cloud_rotation_requires_exact_endpoint
+  test_bug168_short_certificate_is_healthy_and_not_immediately_due
+  test_bug169_future_live_certificate_is_unhealthy
+  test_bug170_candidate_reuse_requires_exact_san_and_key
+  test_bug171_rotation_record_and_status_failures_propagate
+  test_bug172_reopen_policy_default_stun_port_is_normalized
+  test_bug172_reopen_apply_with_stun_mismatch_writes_nothing
+  test_bug168_reopen_due_uses_actual_seconds
+  test_bug168_reopen_one_day_certificate_policy
+  test_bug193_saved_timer_rejects_invalid_renewal_window
+  test_bug171_reopen_directory_targets_fail_closed
+  test_bug189_install_root_symlink_is_refused_before_materialize
+  test_new_certificates_use_rsa3072_for_issue_and_rotation
   test_retry_already_updated_cloud
   test_retry_cloud_identity_must_be_unambiguous
   test_post_success_readback_failure_then_retry

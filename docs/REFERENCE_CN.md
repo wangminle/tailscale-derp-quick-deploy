@@ -5,7 +5,7 @@
 > 本文是中文的详细用户指南（技术参考）。主仓库首页 `README.md` 为精简版中文快速上手；英文用户指南见同目录的 `REFERENCE_EN.md`。
 
 > **脚本文件**：`deploy_derper_ip_selfsigned.sh`  
-> **当前版本**：0.3.0（2026-10-29）\
+> **当前版本**：0.3.2（2026-12-12）\
 > **查看版本**：`bash scripts/deploy_derper_ip_selfsigned.sh --version`
 
 ![Linux](https://img.shields.io/badge/OS-Linux-blue?logo=linux&logoColor=white)
@@ -63,6 +63,7 @@ derper -c ./derper.json -hostname 127.0.0.1 -certmode manual -certdir ./certs \
 ### 硬件与网络
 - 一台具备**公网 IPv4** 的 Linux 主机（云服务器或能被公网访问的家宽设备）
 - 端口可放行：`DERP_PORT/tcp`（默认 30399）、`STUN_PORT/udp`（默认 3478）
+- 可选放行：`41641/udp`（tailscaled 的 WireGuard/disco 端口，不是 derper 端口）；不放行不影响中继，只在需要本机与对端直连时添加
 - DERP TCP 端口可通过 `--derp-port` 改为其他空闲端口；云安全组、本机防火墙与 derpMap 的 `DERPPort` 须同步。443 对受限网络更友好，但可能与 HTTPS 服务冲突。
 - 出站网络可访问 Go 模块代理（国内建议配置 `GOPROXY` 与 `GOSUMDB`）
 
@@ -232,10 +233,10 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh \
   - 为 0：服务未起、被防火墙/安全组拦截，或监听端口与预期不符；放行 `${DERP_PORT}/tcp` 与 `${STUN_PORT}/udp`，UFW 可执行 `ufw allow <端口>/tcp|udp`。
 - 纯 IP 配置判定（基于 unit）
   - 为 0：说明当前 unit 非“纯 IP 模式”（如 HostName 非 IP）。执行 `--repair` 重写，或 `--force` 全量重装；若公网 IP 变更，请同步 `--ip`。
-- 证书（存在/SAN 匹配 IP/30 天内不过期）
-  - 任一为 0：重新运行脚本（或 `--repair`）以重签证书；若 IP 有变化需确保 `--ip` 指向新 IP；缺少 openssl 请先安装。
+- 证书（存在/SAN 匹配 IP/当前已生效且未过期/私钥匹配）
+  - 7/30/90 天仅为独立预警，不作为发布门槛；短期证书按当前有效性判断。任一为 0：重新运行脚本（或 `--repair`）以重签证书；若 IP 有变化需确保 `--ip` 指向新 IP；缺少 openssl 请先安装。
 - 客户端校验模式
-  - on：启用 `-verify-clients`，要求本机 tailscaled 已登录（推荐）。如仅测试可 `--no-verify-clients` 暂时跳过（不建议长期）。
+  - on：启用 `-verify-clients`，要求本机 tailscaled 已登录（推荐）。分别核对 systemd 合并配置、实际进程参数和 derper 服务用户的 LocalAPI；进程参数不可读时为未知，不误报健康。如仅测试可 `--no-verify-clients` 暂时跳过（不建议长期）。
 - 运行用户（服务执行的用户与组）
   - 显示将以哪个用户/组运行 derper 服务（如 `derper（组：derper）`）
   - 默认使用当前登录用户；生产环境推荐 `--dedicated-user`（也可通过 `--user` 自定义）
@@ -272,6 +273,8 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh \
                           以实际目标查询和构建判断成败，不用代理首页作硬门禁；不自动切换
 --gosumdb <VALUE>         Go 校验数据库，例：sum.golang.google.cn
 --gotoolchain <MODE>      go 工具链策略，默认 auto（按目标模块要求获取工具链）
+                          基础 Go 缺失或过旧时兜底安装官方 Go 1.27.5（固定 SHA-256）
+                          后续 sudo 调用会主动发现 /usr/local/go/bin/go，不重复下载或覆盖合格版本
 
 --no-verify-clients       关闭客户端校验（默认不开启此项；仅测试）
 --force-verify-clients    强制开启客户端校验（默认行为）
@@ -293,11 +296,11 @@ prepare | apply | cancel | maintain
                           候选证书准备/确认切换/丢弃/同机维护；详见维护指南
 --enable-auto-maintain    写授权与 Tailnet 目标就绪时登记本节点自动换证并安装独立 timer
 --disable-auto-maintain   关闭自动换证、改回人工并删除维护 timer
---lead-days <int>         到期前提前天数，默认 30（随短期证书收紧），显式值须在有效期内
+--lead-days <int>         到期前提前天数，默认有效期 10%（至少 1 天、最多 30 天），显式值须在有效期内；按实际剩余秒数判断，启用自动维护时须小于有效期（1 天证书不支持自动维护）
 --policy-credential FILE  独立 root 凭据文件，默认 /etc/derper/policy-api.env
 --tailnet NAME            目标 Tailnet，自动维护必填；本机登录不能当成写授权
 --relax-socket-perms      临时放宽 tailscaled socket 到 0666（不推荐，仅紧急情况；脚本退出时恢复）
---tls-connlimit N         单 IP 并发 DERP TLS 连接上限（nft/iptables connlimit）
+--tls-connlimit N         单 IP 并发 DERP TLS 连接上限（nft 同时覆盖 IPv4/IPv6；iptables 回退仅覆盖 IPv4）
                           显式传 0 移除已装规则；省略该选项则不改动已有规则
                           规则安装失败时保留原有规则并返回非 0；显式 0 移除失败或有残留同样返回非 0
                           不能与 --health-check/--check/--dry-run 同用
@@ -324,6 +327,7 @@ prepare | apply | cancel | maintain
                           --metrics-textfile 写入失败时仍输出摘要，但退出码为 1，旧指标文件保持不变
                           不能与 --check/--dry-run/--repair/--force/--uninstall/--recover-interrupted 同用
 --metrics-textfile <P>    将健康检查导出为 Prometheus 文本指标到路径 P
+                          调度安装会把指标、状态及探针的相对路径转为绝对路径；cron 中的 % 自动转义
                           （必须与 --health-check 或 --install-healthcheck-cron 一起使用；结合 node_exporter 使用）
 --uninstall               停止并卸载 derper 的 systemd 服务（保留二进制与证书；同时删除健康检查 timer/cron、证书维护 service/timer 与 --tls-connlimit 规则，
                           /usr/local/lib/derper-deploy 下的健康检查稳定副本保留，可手动删除）。
@@ -555,6 +559,25 @@ service iptables save
 
 **注意**：别忘了同时在云服务商的安全组中开放这些端口（阿里云、腾讯云、AWS 等）。
 
+### 第三个端口：41641/udp（可选，默认不放行）
+
+`41641` 是 tailscaled 的默认端口（`--port` 可改），承载 WireGuard 数据面与 disco 探测；**它不是 derper 的端口**，所以上面的 DERP/STUN 规则里没有它。默认启用 `-verify-clients` 时部署机上一定有本机 tailscaled，通常也就能看到这个 UDP 监听。
+
+- 不放行：DERP TCP 中继仍可使用；本机与对端仍可能通过 NAT 穿透和出站 UDP 建立直连，实际路径以 `tailscale status` 为准。
+- 放行：可提高对端与该服务器建立直连的成功率，代价是多一个对公网应答的 UDP 入口。STUN/UDP 探测受阻不等于 DERP/TCP 中继不可用。
+- 脚本与 `--auto-ufw` 都不会添加该规则；需要时手动执行，并在云安全组入方向追加 `UDP 41641`：
+
+```bash
+# UFW
+ufw allow 41641/udp
+
+# firewalld
+firewall-cmd --permanent --add-port=41641/udp && firewall-cmd --reload
+
+# iptables
+iptables -I INPUT -p udp --dport 41641 -j ACCEPT
+```
+
 ---
 
 ## 排障
@@ -651,12 +674,13 @@ fi
 ✅ 配置：当前 unit 与本次目标参数一致
 ✅ 证书：在线服务与磁盘证书一致
 ✅ 证书：命名兼容 derper manual（<hostname>.crt/.key）
-✅ 客户端校验：tailscaled 正在运行
+✅ 客户端校验运行参数：已确认启用 -verify-clients
+✅ LocalAPI：已确认 derper 服务用户可访问
 ✅ 证书：有效期剩余 287 天
 ℹ️  资源：derper 内存 RSS 约 3 MiB
 ```
 
-未知结果会以 ⚠️ 行提示（例如"证书：无权限确认"或"客户端校验：已启用，但无法确认 derper 服务用户能否使用 tailscaled LocalAPI"），并返回退出码 2。脚本在调用者（常为 root）请求成功后，会切换为 unit 中的 `User=` 实际请求 LocalAPI；socket 属主/权限位以及调用者自身能访问都只能作为线索，不能代替该请求。无法切换身份时结果为未知。
+未知结果会以 ⚠️ 行提示（例如"证书：无权限确认"或"客户端校验运行参数：无法读取实际进程参数，状态未知"），并返回退出码 2。脚本在调用者（常为 root）请求成功后，会切换为 unit 中的 `User=` 实际请求 LocalAPI；socket 属主/权限位以及调用者自身能访问都只能作为线索，不能代替该请求。无法切换身份时结果为未知。
 
 Prometheus 指标样例（文本文件内容）：
 
@@ -729,7 +753,7 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh --uninstall --purge
 sudo bash scripts/deploy_derper_ip_selfsigned.sh --uninstall --purge-all
 ```
 
-注意：卸载不影响 Tailscale 本体（tailscaled、客户端等）。若需一起移除，请按发行版常规方式操作。普通卸载和 `--purge` 保留健康检查稳定副本及维护脚本副本；`--purge-all` 删除稳定程序和 status（默认目录 `/usr/local/lib/derper-deploy/`，并兼顾 cron 回退目录），以及维护脚本副本和 `target.conf`，空目录一并移除。目录内其他用户文件保留；副本目录为符号链接或删除失败时返回非零。维护 service/timer 的文件、启用或运行状态残留时，其余清理仍会继续，但最终退出非零且不报告“完成”。
+注意：卸载不影响 Tailscale 本体（tailscaled、客户端等）。若需一起移除，请按发行版常规方式操作。普通卸载和 `--purge` 保留健康检查稳定副本及维护脚本副本；`--purge-all` 删除稳定程序和 status（默认目录 `/usr/local/lib/derper-deploy/`，并兼顾 cron 回退目录），以及维护脚本副本和 `target.conf`，空目录一并移除。目录内其他用户文件保留；副本目录为符号链接或删除失败时返回非零。健康检查调度、维护 service/timer、限流规则、主 unit、二进制或受管目录的删除失败都会聚合报告；其余清理仍继续，但最终退出非零且不报告“完成”。
 
 ---
 
