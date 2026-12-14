@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.3.3] - 2026-12-12
+
+- Fix BUG-194: keep the most recent successful build-time sample per parallelism level and reuse it when switching back; interactive progress shows an estimated percentage and its source, falling back to the rough estimate when no sample exists. Add a regression.
+- Condense the bilingual README (DOC-031) around purpose, deployment steps, and common commands; sync the version and document headers to 0.3.3.
+
 ## [0.3.2] - 2026-12-12
 
 - Fix the CHK-088 findings: BUG-192 follows Go flag boundaries for positional, Boolean, and value-taking arguments and preserves the live process's argument boundaries; BUG-193 blocks existing timers whose renewal lead time equals the certificate lifetime, while preserving manual issuance and disabling; TST-045 waits for the S2 fixture process to execute the old binary before replacing it. Add two regressions.
@@ -886,4 +891,4 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh \
 
 **Update Date**: 2026-12-12
 
-**Version**: 0.3.2
+**Version**: 0.3.3

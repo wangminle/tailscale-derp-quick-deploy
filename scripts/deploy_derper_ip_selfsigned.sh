@@ -9,7 +9,7 @@
 set -euo pipefail
 
 # 脚本自身版本（与 docs/CHANGELOG_*.md、仓库根目录 VERSION 保持同步）
-SCRIPT_VERSION="0.3.2"
+SCRIPT_VERSION="0.3.3"
 SCRIPT_VERSION_DATE="2026-12-12"
 
 # 默认端口
@@ -1624,14 +1624,21 @@ infer_healthcheck_settings_from_unit() {
 # 也不改写部署事务的 trap。fd 3 在重定向命令错误前保留终端输出。
 _run_with_progress() {
   local _progress_label="$1" error_file="$2" limit="$3"; shift 3
-  local _progress_started=$SECONDS _progress_tty=0 rc=0
+  local _progress_started=$SECONDS _progress_tty=0 rc=0 start_details="最长 $limit 秒"
   if [[ -t 2 && "${TERM:-dumb}" != dumb && "${OUTPUT_FORMAT:-text}" != json && "${DERPMAP_ONLY:-0}" != 1 ]]; then
     _progress_tty=1
+    if [[ "${_progress_estimate_seconds:-0}" -gt 0 ]]; then
+      start_details="预估约 ${_progress_estimate_seconds} 秒（${_progress_estimate_source:-按已等待时间}），${start_details}"
+    fi
   fi
-  printf '[进行中] %s（最长 %s 秒）\n' "$_progress_label" "$limit" >&2
+  printf '[进行中] %s（%s）\n' "$_progress_label" "$start_details" >&2
   _timeout_run "$limit" "$@" 3>&2 2>"$error_file" || rc=$?
   if [[ "$rc" == 0 ]]; then
-    printf '[完成] %s（用时 %s 秒）\n' "$_progress_label" "$((SECONDS - _progress_started))" >&2
+    local completion=''
+    if [[ "$_progress_tty" == 1 && "${_progress_estimate_seconds:-0}" -gt 0 ]]; then
+      completion='100%，'
+    fi
+    printf '[完成] %s（%s用时 %s 秒）\n' "$_progress_label" "$completion" "$((SECONDS - _progress_started))" >&2
   else
     printf '[未完成] %s（退出码 %s，用时 %s 秒）\n' "$_progress_label" "$rc" "$((SECONDS - _progress_started))" >&2
   fi
@@ -1639,13 +1646,19 @@ _run_with_progress() {
 }
 
 _wait_with_progress() {
-  local child="$1" dots='.' rc=0
+  local child="$1" dots='.' rc=0 elapsed estimate progress=''
   if [[ "${_progress_tty:-0}" != 1 ]]; then
     wait "$child"
     return $?
   fi
   while kill -0 "$child" 2>/dev/null; do
-    printf '\r\033[2K[进行中] %s%-3s 已等待 %s 秒' "$_progress_label" "$dots" "$((SECONDS - _progress_started))" >&3
+    elapsed=$((SECONDS - _progress_started))
+    if [[ "${_progress_estimate_seconds:-0}" -gt 0 ]]; then
+      estimate=$((elapsed * 10 / _progress_estimate_seconds * 10))
+      estimate=$((estimate > 90 ? 90 : estimate))
+      progress="  预估进度 ${estimate}%"
+    fi
+    printf '\r\033[2K[进行中] %s%-3s 已等待 %s 秒%s' "$_progress_label" "$dots" "$elapsed" "$progress" >&3
     case "$dots" in ... ) dots='.' ;; * ) dots="${dots}." ;; esac
     sleep 1
   done
@@ -3788,6 +3801,83 @@ import_local_derper() {
   echo "[信息] 本地产物已发布：version=${version} sha256=${actual}（摘要仅校验完整性，不认证来源）"
 }
 
+# 只为耗时预估计算并行度，不改动 Go 的构建参数。
+derper_build_parallelism() {
+  local cores memory_kib memory_jobs
+  cores=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)
+  [[ "$cores" =~ ^[1-9][0-9]{0,4}$ ]] || cores=1
+  if [[ "${GOMAXPROCS:-}" =~ ^[1-9][0-9]{0,4}$ && "$GOMAXPROCS" -lt "$cores" ]]; then
+    cores=$GOMAXPROCS
+  fi
+  memory_kib=$(awk '$1 == "MemTotal:" {print $2; exit}' /proc/meminfo 2>/dev/null || true)
+  if [[ "$memory_kib" =~ ^[1-9][0-9]{0,11}$ ]]; then
+    # 每 GiB 约按一份并行编译能力估算，四舍五入以容纳系统保留的内存。
+    memory_jobs=$(((memory_kib + 524288) / 1048576))
+    cores=$((cores < memory_jobs ? cores : memory_jobs))
+  fi
+  printf '%s\n' "$((cores < 1 ? 1 : cores))"
+}
+
+# 读取已记录的构建耗时样本，每行“并行度 秒数”，最近更新的在最后。
+# 记录缺失、不可读、不是普通文件或任一行无法识别时返回 1，由调用方回退到粗估。
+derper_build_time_history() {
+  local file="$1" line elapsed count=0
+  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    # 本脚本写出的记录至多几行，超长内容按损坏处理，不逐行解析。
+    (( count < 64 )) || return 1
+    count=$((count + 1))
+    [[ "$line" =~ ^([1-9][0-9]{0,4})[[:space:]]+([1-9][0-9]{1,2})$ ]] || return 1
+    elapsed=${BASH_REMATCH[2]}
+    (( elapsed <= 900 )) || return 1
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "$elapsed"
+  done <"$file"
+  return 0
+}
+
+# 取同一并行度最近一次有效构建耗时；没有可复用样本时返回 1。
+derper_recorded_build_time() {
+  local file="$1" parallelism="$2" recorded_parallelism recorded_elapsed elapsed=''
+  [[ "$parallelism" =~ ^[1-9][0-9]{0,4}$ ]] || return 1
+  # 同一并行度出现多条时只认最后一条。
+  while read -r recorded_parallelism recorded_elapsed; do
+    if [[ "$recorded_parallelism" == "$parallelism" ]]; then elapsed=$recorded_elapsed; fi
+  done < <(derper_build_time_history "$file")
+  [[ -n "$elapsed" ]] || return 1
+  printf '%s\n' "$elapsed"
+}
+
+# 同一并行度只保留最近一次样本，其他并行度的样本原样保留：
+# 切回原配置时仍能复用其历史耗时。
+record_derper_build_time() {
+  local file="$1" parallelism="$2" elapsed="$3" tmp history='' item_parallelism item_elapsed index
+  local max_entries=8
+  local kept=()
+  # 几秒内命中缓存的重建无需替换正常构建的耗时样本。
+  (( elapsed >= 10 && elapsed <= 900 )) || return 0
+  [[ "$parallelism" =~ ^[1-9][0-9]{0,4}$ ]] || return 0
+  [[ ! -L "$file" && ( ! -e "$file" || -f "$file" ) ]] || return 0
+  # 已有记录无法读取或已损坏时只保留本次样本。
+  history=$(derper_build_time_history "$file") || history=''
+  tmp=$(mktemp "${file}.XXXXXXXX") || return 1
+  if [[ -n "$history" ]]; then
+    while read -r item_parallelism item_elapsed; do
+      if [[ "$item_parallelism" != "$parallelism" ]]; then kept+=("$item_parallelism $item_elapsed"); fi
+    done <<<"$history"
+  fi
+  # 记录按最近更新排序；超出上限时淘汰最旧的样本，本次样本放在最后。
+  index=$(( ${#kept[@]} > max_entries - 1 ? ${#kept[@]} - (max_entries - 1) : 0 ))
+  while (( index < ${#kept[@]} )); do
+    printf '%s\n' "${kept[index]}" >>"$tmp" || { rm -f "$tmp"; return 1; }
+    index=$((index + 1))
+  done
+  if ! printf '%s %s\n' "$parallelism" "$elapsed" >>"$tmp" || ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  return 0
+}
+
 install_derper() {
   if [[ -n "${LOCAL_BINARY:-}" ]]; then import_local_derper || return 1; return 0; fi
   echo "[步骤] 安装/构建 derper 可执行文件…"
@@ -3817,17 +3907,30 @@ install_derper() {
   if [[ -n "${GOPROXY_ARG}" ]]; then envs+=("GOPROXY=${GOPROXY_ARG}"); fi
   if [[ -n "${GOSUMDB_ARG}" ]]; then envs+=("GOSUMDB=${GOSUMDB_ARG}"); fi
   echo "[信息] 安装 derper 版本：${DERPER_VERSION}"
+  local timing_file="${go_build_root}/.derper-build-time" parallelism last_elapsed
+  local _progress_estimate_seconds _progress_estimate_source='按 CPU 和内存' build_started build_elapsed
+  parallelism=$(derper_build_parallelism)
+  _progress_estimate_seconds=$((360 / parallelism))
+  if (( _progress_estimate_seconds < 45 )); then _progress_estimate_seconds=45; fi
+  # 只复用同一并行度的样本；各并行度的历史耗时分别保留，见 record_derper_build_time。
+  if last_elapsed=$(derper_recorded_build_time "$timing_file" "$parallelism"); then
+    _progress_estimate_seconds=$last_elapsed
+    _progress_estimate_source='按本机最近构建耗时'
+  fi
+  build_started=$SECONDS
   if ! _run_with_progress '下载/编译 derper' "${_tmpdir}/derper_install.err" 900 env "${envs[@]}" go install "tailscale.com/cmd/derper@${DERPER_VERSION}"; then
     local install_error
     install_error=$(sed -n '1,160p' "${_tmpdir}/derper_install.err" 2>/dev/null || true)
     explain_go_module_failure "$DERPER_VERSION" "$install_error"
     exit 1
   fi
+  build_elapsed=$((SECONDS - build_started))
   if [[ ! -x "${candidate_dir}/derper" ]]; then
     echo "[错误] 候选 derper 未生成：${candidate_dir}/derper。正式二进制未被覆盖。" >&2
     exit 1
   fi
   publish_derper_candidate "${candidate_dir}/derper" || exit 1
+  record_derper_build_time "$timing_file" "$parallelism" "$build_elapsed" 2>/dev/null || true
   echo "[信息] derper 安装到：${BIN_PATH}"
 }
 

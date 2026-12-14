@@ -1306,22 +1306,51 @@ query = '''result=$(resolve_derper_module_version abcdef123456)
 [[ "$result" == v1.104.1 ]]
 printf 'RESULT=%s\\n' "$result"
 '''
-build = 'install_derper\n'
+build = '''# 加快 Bash 的进度时钟，Go 替身仍使用真实等待时间。
+go_build_cache_root() { printf '%s/go-build\\n' "$_tmpdir"; }
+nproc() { printf '%s\\n' "$PROGRESS_TEST_CORES"; }
+unset GOMAXPROCS
+awk() {
+    if [[ "${2:-}" == /proc/meminfo ]]; then printf '1980000\\n'; else builtin command awk "$@"; fi
+}
+sleep() {
+    if [[ "$1" == 1 ]]; then
+        SECONDS=$((SECONDS + 18))
+        builtin command sleep 0.1
+    else
+        builtin command sleep "$@"
+    fi
+}
+publish_derper_candidate() { [[ -x "$1" ]]; }
+install_derper
+'''
+build_label = '下载/编译 derper'
 
-def run(body, label, status, expected_rc, animate=True, term='xterm'):
+def run(body, label, status, expected_rc, animate=True, term='xterm', history=None, cores=2):
+    is_build = label == build_label
     with tempfile.TemporaryDirectory() as tmp:
+        timing_file = os.path.join(tmp, 'go-build', '.derper-build-time')
+        if history is not None:
+            os.makedirs(os.path.dirname(timing_file))
+            with open(timing_file, 'w') as timing:
+                timing.write(f'2 {history}\n')
         go_path = os.path.join(tmp, 'go')
+        if expected_rc:
+            go_result = 'echo deliberate-build-error >&2\nexit 23\n'
+        elif is_build:
+            go_result = 'touch "$GOBIN/derper"\nchmod +x "$GOBIN/derper"\n'
+        else:
+            go_result = 'printf v1.104.1\n'
         with open(go_path, 'w') as go_file:
-            go_file.write('#!/bin/sh\nsleep 2.2\n' + (
-                'printf v1.104.1\n' if expected_rc == 0 else
-                'echo deliberate-build-error >&2\nexit 23\n'))
+            go_file.write('#!/bin/sh\nsleep 2.2\n' + go_result)
         os.chmod(go_path, 0o755)
         master, slave = pty.openpty()
         proc = subprocess.Popen(
             [os.environ['PROGRESS_TEST_BASH'], '-c', prefix + body, 'progress-test',
              os.environ['PROGRESS_TEST_SCRIPT'], tmp],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=slave,
-            env=dict(os.environ, TERM=term, PATH=tmp + os.pathsep + os.environ['PATH']))
+            env=dict(os.environ, TERM=term, PATH=tmp + os.pathsep + os.environ['PATH'],
+                     PROGRESS_TEST_CORES=str(cores)))
         os.close(slave)
         data = b''
         live = False
@@ -1354,11 +1383,35 @@ def run(body, label, status, expected_rc, animate=True, term='xterm'):
                 assert '\r\x1b[2K[' + status + ']' in text, 'last frame must be cleared: ' + text
             else:
                 assert b'\x1b' not in data and '已等待' not in text, text
-            if expected_rc == 0:
-                assert stdout == b'RESULT=v1.104.1\n', stdout
+            if is_build and animate:
+                estimate = history if history is not None else 180
+                source = '按本机最近构建耗时' if history is not None else '按 CPU 和内存'
+                assert f'预估约 {estimate} 秒（{source}），最长 900 秒' in text, text
+                frames = re.findall(r'已等待 (\d+) 秒  预估进度 (\d+)%', text)
+                percentages = [int(value) for _, value in frames]
+                assert percentages == [min(int(seconds) * 10 // estimate * 10, 90) for seconds, _ in frames], text
+                assert list(dict.fromkeys(percentages)) == list(range(0, 100, 10)), text
+                assert percentages.count(90) > 1, text
+                assert ('[完成] ' + label + '（100%，' in text) == (expected_rc == 0), text
             else:
+                assert '预估' not in text and '100%' not in text, text
+            if not is_build:
+                assert stdout == b'RESULT=v1.104.1\n', stdout
+            elif expected_rc:
                 assert 'deliberate-build-error' in text and '退出码 23' in text, text
                 assert not os.path.exists(os.path.join(tmp, 'derper'))
+                if history is None:
+                    assert not os.path.exists(timing_file)
+                else:
+                    with open(timing_file) as timing:
+                        assert timing.read() == f'2 {history}\n', text
+            elif animate:
+                with open(timing_file) as timing:
+                    jobs, measured = map(int, timing.read().split())
+                completed = int(re.search(r'100%，用时 (\d+) 秒', text).group(1))
+                assert jobs == 2 and abs(measured - completed) <= 1, text
+            else:
+                assert not os.path.exists(timing_file), 'short cached builds must not update history'
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -1367,13 +1420,16 @@ def run(body, label, status, expected_rc, animate=True, term='xterm'):
 
 for mode in ('', fallback):
     run(mode + query, '解析 derper 同源版本', '完成', 0)
-    run(mode + build, '下载/编译 derper', '未完成', 1)
+run(build, build_label, '未完成', 1)
+run(fallback + build, build_label, '未完成', 1, history=240, cores=4)
+run(build, build_label, '完成', 0)
+run(build, build_label, '完成', 0, animate=False, term='dumb')
 run(query, '解析 derper 同源版本', '完成', 0, animate=False, term='dumb')
 run('OUTPUT_FORMAT=json\n' + query, '解析 derper 同源版本', '完成', 0, animate=False)
 run('DERPMAP_ONLY=1\n' + query, '解析 derper 同源版本', '完成', 0, animate=False)
 PY
   [[ "$?" == 0 ]] || fail "live terminal progress contract failed"
-  ok "both install stages show live dots and elapsed time; failure diagnostics and quiet terminal modes work"
+  ok "terminal progress shows elapsed time and build percentage; failure diagnostics and quiet modes work"
 }
 
 test_module_query_survives_missing_timeout() {
@@ -3497,6 +3553,70 @@ test_bug191_systemd_percent_is_escaped_independently_of_cron() {
   ok 'BUG191: systemd percent escaping stays separate from cron escaping'
 }
 
+test_bug194_build_time_history_is_kept_per_parallelism() {
+  local tmp
+  tmp=$(mktemp -d)
+  (
+    trap 'rm -rf "$tmp"' EXIT
+    set +e
+    DERPER_TEST_MODE=1 source "$SCRIPT"
+    local timing="$tmp/go-build/.derper-build-time" log="$tmp/estimate.log" rc=0 p before ESTIMATE
+    DEPLOY_STATE_DIR="$tmp/state"
+    _tmpdir="$tmp"
+    mkdir -p "$tmp/go-build" "$tmp/work"
+    # 固定并行度和构建用时；替身只记录 install_derper 选中的预估秒数与来源。
+    derper_build_parallelism() { printf '%s\n' "$TEST_PARALLELISM"; }
+    go_build_cache_root() { printf '%s/go-build\n' "$tmp"; }
+    prepare_go_build_root() { mkdir -p "${_tmpdir}/work"; }
+    ensure_go() { :; }
+    publish_derper_candidate() { [[ -x "$1" ]]; }
+    _run_with_progress() {
+      printf '%s|%s\n' "$_progress_estimate_seconds" "$_progress_estimate_source" >>"$log"
+      [[ "${TEST_BUILD_FAIL:-0}" -eq 0 ]] || return 23
+      touch "${GOBIN}/derper" && chmod 755 "${GOBIN}/derper"
+      SECONDS=$((SECONDS + TEST_BUILD_SECONDS))
+    }
+    build() {
+      TEST_PARALLELISM=$1 TEST_BUILD_SECONDS=$2 TEST_BUILD_FAIL=0
+      install_derper >/dev/null 2>"$tmp/err" || fail "并行度 $1 的构建替身失败：$(tail -n 3 "$tmp/err")"
+      ESTIMATE=$(tail -n 1 "$log")
+    }
+    # 首次构建没有样本：按硬件粗估 180 秒，随后记下 2 核的 240 秒。
+    build 2 240
+    [[ "$ESTIMATE" == '180|按 CPU 和内存' && "$(cat "$timing")" == '2 240' ]] || fail "首次构建应粗估并记录样本：$ESTIMATE / $(cat "$timing")"
+    # 换成 4 核成功构建后，2 核的样本必须保留。
+    build 4 90
+    [[ "$ESTIMATE" == '90|按 CPU 和内存' ]] || fail "4 核没有样本时应粗估 90 秒：$ESTIMATE"
+    [[ "$(cat "$timing")" == $'2 240\n4 90' ]] || fail "换并行度后不得丢弃原有样本：$(tr '\n' ';' <"$timing")"
+    # 切回 2 核：复用其最近样本，而不是回退到粗估。
+    build 2 12
+    [[ "$ESTIMATE" == '240|按本机最近构建耗时' ]] || fail "BUG194: 切回原并行度后应复用其最近样本：$ESTIMATE"
+    [[ "$(cat "$timing")" == $'4 90\n2 12' ]] || fail "更新 2 核样本时应保留 4 核样本：$(tr '\n' ';' <"$timing")"
+    build 4 15
+    [[ "$ESTIMATE" == '90|按本机最近构建耗时' ]] || fail "4 核的样本应同样保留：$ESTIMATE"
+    [[ "$(cat "$timing")" == $'2 12\n4 15' ]] || fail "更新 4 核样本时应保留 2 核样本：$(tr '\n' ';' <"$timing")"
+    # 构建失败时不改动已有样本。
+    before=$(cat "$timing")
+    rc=0; ( TEST_PARALLELISM=2 TEST_BUILD_SECONDS=60 TEST_BUILD_FAIL=1 install_derper >/dev/null 2>&1 ) || rc=$?
+    [[ "$rc" -eq 1 && "$(cat "$timing")" == "$before" ]] || fail "构建失败应返回 1 且保持样本不变：rc=$rc"
+    # 几秒内完成的重建不替换样本。
+    build 2 3
+    [[ "$(cat "$timing")" == "$before" ]] || fail '不足 10 秒的重建不得改动样本'
+    # 旧版单行记录仍可复用。
+    printf '2 240\n' >"$timing"
+    build 2 12
+    [[ "$ESTIMATE" == '240|按本机最近构建耗时' && "$(cat "$timing")" == '2 12' ]] || fail "旧版单行记录应可复用：$ESTIMATE / $(cat "$timing")"
+    # 记录损坏时回退粗估，成功构建后只保留新样本。
+    printf '2 corrupt\n' >"$timing"
+    build 2 30
+    [[ "$ESTIMATE" == '180|按 CPU 和内存' && "$(cat "$timing")" == '2 30' ]] || fail "损坏记录应回退粗估并被替换：$ESTIMATE / $(cat "$timing")"
+    # 样本条数有上限：淘汰最旧的并行度，最近更新的排在最后。
+    for p in 1 2 3 4 5 6 7 8 9 10; do build "$p" 60; done
+    [[ "$(cat "$timing")" == $'3 60\n4 60\n5 60\n6 60\n7 60\n8 60\n9 60\n10 60' ]] || fail "样本条数应受限且按最近更新排序：$(tr '\n' ';' <"$timing")"
+    ok 'BUG194: build time history is kept per parallelism'
+  )
+}
+
 failed=0
 run_case() {
   local rc
@@ -3534,6 +3654,7 @@ cases=(
   test_bug185_user_assignment_allows_spaces_around_equals
   test_bug190_purge_all_removes_non_executable_binary
   test_bug191_systemd_percent_is_escaped_independently_of_cron
+  test_bug194_build_time_history_is_kept_per_parallelism
   test_no_crlf_and_syntax
   test_source_does_not_run_main
   test_source_survives_unset_user

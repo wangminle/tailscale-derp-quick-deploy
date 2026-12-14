@@ -5,7 +5,7 @@
 > 本文是中文的详细用户指南（技术参考）。主仓库首页 `README.md` 为精简版中文快速上手；英文用户指南见同目录的 `REFERENCE_EN.md`。
 
 > **脚本文件**：`deploy_derper_ip_selfsigned.sh`  
-> **当前版本**：0.3.2（2026-12-12）\
+> **当前版本**：0.3.3（2026-12-12）\
 > **查看版本**：`bash scripts/deploy_derper_ip_selfsigned.sh --version`
 
 ![Linux](https://img.shields.io/badge/OS-Linux-blue?logo=linux&logoColor=white)
@@ -226,6 +226,8 @@ sudo bash scripts/deploy_derper_ip_selfsigned.sh \
   - 二进制=0：正式安装阶段会自动构建安装；预构建产物可用 `--binary FILE --binary-sha256 HEX --derper-version VER` 导入，但默认同源门禁仍可能需要联网解析映射，不能将其理解为无条件离线部署。
   - 需要构建时会实际解析目标模块并显示请求值、规范模块版本、原始 revision、最终完整源 commit 和解析状态；原始 revision 可能是 tag 对象 SHA，不能直接当成 peeled 源 commit，未确认的字段显示未知。
   - Go 构建行分别显示基础 Go、目标模块 Go 要求和实际有证据的构建工具链；Go 校验路径显示有效 GOPROXY/GOSUMDB。代理首页可达不代替目标模块与工具链验证。
+  - 交互终端每秒刷新跳点和等待时间。模块解析最长 60 秒，下载和编译最长 900 秒。进度写入 stderr，重定向、`TERM=dumb` 和 JSON 模式只显示静态起止提示。构建失败时会显示错误详情。
+  - 下载和编译的百分比按已用时间估算。脚本优先复用本机保存的成功构建记录：每个估算并行度分别保留最近一条，耗时须在 10 到 900 秒之间，只使用与当前并行度相同的样本。无匹配记录时按 CPU 和内存粗估。例如 2 核、2 GiB 预计 180 秒，每 18 秒前进 10%。若匹配记录为 240 秒，则每 24 秒前进 10%。运行中最多显示 90%，构建命令成功后显示 100%。
   - 缺少 Go 或基础 Go 低于 1.21 时，构建目标显示 `unavailable`：不会用旧 Go 查询 Origin，也不会仅因此使其他只读 check 失败；正式安装会先准备 Go 再解析，准备后仍失败则停止安装。
   - 服务文件=0：正式安装会自动写入 systemd；无 systemd 见下述“服务管理器”。
   - 运行=0：`journalctl -u derper -f` 看日志，多为端口冲突或证书路径/权限问题。

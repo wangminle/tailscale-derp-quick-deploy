@@ -5,7 +5,7 @@
 > This is the detailed English user guide (technical reference). For the simplified Chinese quickstart now used as the main README, go to `../README.md`. For the Chinese user guide, see `REFERENCE_CN.md` in this folder.
 
 > **Script File**: `deploy_derper_ip_selfsigned.sh`  
-> **Current Version**: 0.3.2 (2026-12-12)\
+> **Current Version**: 0.3.3 (2026-12-12)\
 > **Show version**: `bash scripts/deploy_derper_ip_selfsigned.sh --version`
 
 ![Linux](https://img.shields.io/badge/OS-Linux-blue?logo=linux&logoColor=white)
@@ -191,6 +191,8 @@ Pre-check outputs several key items, their meanings and solutions (in order of a
   - Binary=0: Formal installation auto-builds. A prebuilt artifact can be imported with `--binary FILE --binary-sha256 HEX --derper-version VER`, but the default same-origin gate may still need to resolve mappings online; this is not an unconditional offline promise.
   - When a build is needed, the script resolves the actual target module and prints the requested value, canonical module version, original revision, final full source commit, and resolution state. The original revision may be a tag-object SHA and must not be presented as the peeled source commit; unconfirmed fields remain unknown.
   - The Go build line separates the base Go, target-module Go requirement, and build toolchain supported by actual evidence. The Go verification path shows effective GOPROXY/GOSUMDB. Reaching a proxy homepage does not replace target-module and toolchain verification.
+  - An interactive terminal refreshes the animated dots and elapsed time every second. Module resolution has a 60-second limit, and download and compilation have a 900-second limit. Progress goes to stderr. Redirected output, `TERM=dumb` and JSON mode retain only static start and end messages. Build failures include error details.
+  - Download and build progress is estimated from elapsed time. The script keeps the last successful local build per estimated parallelism, provided it took 10 to 900 seconds, and uses the sample whose parallelism matches. Otherwise it estimates from CPU and memory. For example, 2 vCPUs and 2 GiB give a 180-second estimate, advancing 10% every 18 seconds. A matching 240-second sample advances 10% every 24 seconds. Progress stops at 90% until the build command succeeds, then reaches 100%.
   - If Go is missing or base Go is older than 1.21, the build target is `unavailable`: the old toolchain is not used for an Origin query, and other read-only checks do not fail solely for this reason. Formal installation prepares Go before resolution and stops if resolution still fails afterward.
   - Service file=0: Formal installation will auto-write to systemd; for non-systemd see "Service Manager" below.
   - Running=0: `journalctl -u derper -f` to check logs, mostly port conflicts or cert path/permission issues.

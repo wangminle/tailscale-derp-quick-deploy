@@ -6,7 +6,7 @@
 
 | 文件 | 职责 | 运行环境 | CI | 传参单跑 | 退出码 |
 | --- | --- | --- | --- | --- | --- |
-| test_deploy_script.sh | 主回归套件：参数解析、环境检查、证书、unit、防火墙、健康检查、向导、main 编排与底层辅助函数（126 个注册入口，含安装进度伪终端验证、失败门禁变异回归、BUG-165 合并 unit/运行参数检查、ADJ-039 工具链校验及 BUG-174～185 行为反例，按领域组织） | 非 root（root 专属断言自动跳过） | ✅ | ✅ | 0 通过 / 1 有失败 |
+| test_deploy_script.sh | 主回归套件：参数解析、环境检查、证书、unit、防火墙、健康检查、向导、main 编排与底层辅助函数（127 个注册入口，含安装进度伪终端验证、失败门禁变异回归、BUG-165 合并 unit/运行参数检查、ADJ-039 工具链校验及 BUG-174～185 行为反例，按领域组织） | 非 root（root 专属断言自动跳过） | ✅ | ✅ | 0 通过 / 1 有失败 |
 | test_review_regressions.sh | 审查回归：历次审查反例的先红后绿用例、B 阶段行为、回环接口与加固一致性、默认发布门禁/LocalAPI服务用户请求，以及 BUG-130～160 诊断边界/维护提示/RegionID预检/健康调度/最小授权/Go构建缓存与空间门禁、DEV-016统一版本模型和工具链预检（118 用例） | 非 root（root/工具缺失场景输出 skip） | ✅ | ✅ | 0 通过 / 1 有失败 |
 | test_s2_fixes.sh | S2 批次修复行为回归（BUG-053/055/059/060/061/070/077～081/110，24 用例），替身服务管理，含已就绪跳过、首次迁移/权限修复/恢复集保护及unit仅最终重启 | 非 root，需 gcc | ✅ | ✅ | 0 通过 / 1 有失败 |
 | test_s2_evidence.sh | 真实环境证据：flock、服务用户权限、旧用户恢复、BUG-110就绪跳过/换用户/不可读拒绝，以及 root 拒绝低权限同名进程/不可信 inode | 需 root + flock + useradd + gcc | ✅（sudo） | ❌（整文件执行） | 0 通过 / 1 失败 / 2 环境不符 |
@@ -72,6 +72,7 @@
 | CHK-086 重开与新增 BUG-165/168/171/172/175/178/185/188～191 | test_deploy_script.sh 的 test_bug165_last_verify_clients_value_wins、test_bug178_continuation_joins_with_a_space、test_bug185_user_assignment_allows_spaces_around_equals、test_bug190_purge_all_removes_non_executable_binary、test_bug191_systemd_percent_is_escaped_independently_of_cron；test_d_stage.sh 的 test_bug172_reopen_*、test_bug168_reopen_*、test_bug171_reopen_directory_targets_fail_closed、test_bug189_install_root_symlink_is_refused_before_materialize；test_c_stage.sh 的 test_bug188_derpmap_invalid_inputs_fail_without_fragment；test_review_regressions.sh 的 test_bug175_reopen_check_entry_discovers_installed_go。覆盖重复布尔参数后者生效、默认端口规范化与零写入、实际秒数续期与 1 天证书策略、目录/链接路径拒绝、链接安装根目录先拒绝、非法 Region 输出为空、入口发现自装 Go、续行与 `User =` 解析、无执行位二进制清理及 systemd `%%` 转义 |
 | BUG-187 | test_c_stage.sh 的 test_bug187_derpmap_success_exit_ignores_unrelated_unknown_layers；可信 JSON 输出退出 0 |
 | BUG-192、BUG-193、TST-045 | 主套件的 `test_bug192_go_flag_argument_boundaries` 覆盖 Go 参数终止、布尔与带值参数、NUL 保留及健康模式不降级；D 阶段的 `test_bug193_saved_timer_rejects_invalid_renewal_window` 覆盖旧配置两次拒绝、证书与候选保全及停用；S2 的 `test_bug077_running_exe_not_disk_binary` 等待目标 inode，非 Linux `/proc` 环境跳过 |
+| BUG-194 | 主套件的 `test_bug194_build_time_history_is_kept_per_parallelism`；覆盖 2→4→2 切换后各并行度样本互不覆盖、构建失败与不足 10 秒的重建不改样本、旧版单行记录可复用、损坏记录回退粗估及样本条数上限 |
 | 后续新增缺陷 | 修复时按先红后绿补入对应套件，实际状态见task-list.md，不在本文复制容易过期的待修编号列表 |
 
 ## 本地运行
